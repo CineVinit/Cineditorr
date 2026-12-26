@@ -1,0 +1,2749 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AspectRatio,
+  ClipEffects,
+  ClipTransform,
+  CropAspectPreset,
+  EasingType,
+  EditorSettings,
+  GuideSettings,
+  KeyframeProperty,
+  MediaAsset,
+  PerformanceMode,
+  PreviewResolution,
+  ProjectData,
+  ProxyPlaybackMode,
+  TextStyle,
+  TimelineClip,
+  TrackKind,
+  TransitionType,
+  createDefaultProject,
+  defaultEffects,
+  defaultGuides,
+  defaultTextStyle,
+  defaultTransform,
+} from './types/editor';
+import { clamp, uid } from './utils/format';
+import { parseSubtitleFile } from './engine/subtitleEngine';
+import { replaceFontInProject } from './engine/fontManager';
+import { TitleCardTemplate } from './data/typographyPresets';
+import { createColorMatteAsset, importMediaFile } from './engine/mediaEngine';
+import {
+  computeClipEffectiveAudioVolume,
+  computeClipSourceTime,
+  createMediaElementCache,
+  disposeMediaElementCache,
+  evictInactiveDecoders,
+  getOrCreateAudioElement,
+  getOrCreateVideoElement,
+} from './engine/renderer';
+import { performanceManager } from './engine/performanceManager';
+import { getProjectDuration } from './engine/exportEngine';
+import { ANIMATION_PRESETS, evaluateTransform, upsertKeyframe } from './engine/keyframes';
+import {
+  clearAutosave,
+  loadAutosave,
+  parseProjectJson,
+  saveAutosave,
+  saveProjectToFile,
+} from './engine/projectStorage';
+import { TopBar } from './components/TopBar';
+import { MediaPanel } from './components/MediaPanel';
+import { PreviewPanel } from './components/PreviewPanel';
+import { InspectorPanel } from './components/InspectorPanel';
+import { TimelinePanel } from './components/TimelinePanel';
+import { KeyframeDrawer } from './components/KeyframeDrawer';
+import { ExportModal } from './components/ExportModal';
+import { SettingsModal } from './components/SettingsModal';
+import { DesktopKitModal } from './components/DesktopKitModal';
+import { RelinkModal } from './components/RelinkModal';
+import { ProxyManagerModal } from './components/ProxyManagerModal';
+import { CropRect, fitCropRectToAspect } from './components/CropOverlay';
+import {
+  clearUnusedProxies,
+  deleteProxyBlob,
+  enforceCacheLimit,
+  loadProxyBlob,
+} from './engine/proxyCache';
+import { estimateProxyBenefit, generateProxyVideo } from './engine/proxyEngine';
+
+const MAX_HISTORY = 40;
+
+function cloneProject(p: ProjectData): ProjectData {
+  return {
+    ...p,
+    folders: p.folders.map((f) => ({ ...f })),
+    media: p.media.map((m) => ({ ...m, proxy: m.proxy ? { ...m.proxy } : undefined })),
+    tracks: p.tracks.map((t) => ({ ...t })),
+    clips: p.clips.map((c) => ({
+      ...c,
+      transform: { ...c.transform },
+      effects: { ...c.effects },
+      transitionIn: { ...c.transitionIn },
+      transitionOut: { ...c.transitionOut },
+      keyframes: Object.fromEntries(
+        Object.entries(c.keyframes).map(([k, arr]) => [k, arr ? arr.map((kf) => ({ ...kf, bezier: kf.bezier ? [...kf.bezier] as [number, number, number, number] : undefined })) : []])
+      ),
+      disabledAnimationProps: c.disabledAnimationProps ? [...c.disabledAnimationProps] : undefined,
+      armedAnimationProps: c.armedAnimationProps ? [...c.armedAnimationProps] : undefined,
+      textStyle: c.textStyle
+        ? {
+            ...c.textStyle,
+            wordTimings: c.textStyle.wordTimings ? c.textStyle.wordTimings.map((wt) => ({ ...wt })) : undefined,
+          }
+        : undefined,
+      colorGradient: c.colorGradient ? { ...c.colorGradient } : undefined,
+    })),
+    markers: p.markers.map((m) => ({ ...m })),
+    settings: {
+      ...p.settings,
+      guides: p.settings.guides ? { ...p.settings.guides } : undefined,
+      proxy: { ...p.settings.proxy },
+    },
+  };
+}
+
+function preserveLiveProxyState(restored: ProjectData, current: ProjectData): ProjectData {
+  const currentMap = new Map(current.media.map((m) => [m.id, m.proxy]));
+  return {
+    ...restored,
+    media: restored.media.map((m) => {
+      const liveProxy = currentMap.get(m.id);
+      return liveProxy ? { ...m, proxy: liveProxy } : m;
+    }),
+  };
+}
+
+export default function App() {
+  const [project, setProject] = useState<ProjectData>(() => createDefaultProject());
+  const [historyPast, setHistoryPast] = useState<ProjectData[]>([]);
+  const [historyFuture, setHistoryFuture] = useState<ProjectData[]>([]);
+  const [unsaved, setUnsaved] = useState(false);
+
+  const [selectedClipId, setSelectedClipId] = useState<string | null>(null);
+  const [activeFolderId, setActiveFolderId] = useState<string | null>(null);
+  const [currentTime, setCurrentTime] = useState(0);
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [masterVolume, setMasterVolume] = useState(1);
+  const [masterMuted, setMasterMuted] = useState(false);
+  const [zoomPxPerSec, setZoomPxPerSec] = useState(48);
+  const [cropMode, setCropMode] = useState(false);
+  const [keyframeDrawerOpen, setKeyframeDrawerOpen] = useState(false);
+  const preCropSnapshotRef = useRef<{ clipId: string; transform: ClipTransform } | null>(null);
+  const clipboardClipRef = useRef<TimelineClip | null>(null);
+
+  // Resizable studio panes
+  const [mediaWidth, setMediaWidth] = useState(290);
+  const [inspectorWidth, setInspectorWidth] = useState(318);
+  const [timelineHeight, setTimelineHeight] = useState(268);
+
+  // Modals & notifications
+  const [exportOpen, setExportOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsInitialTab, setSettingsInitialTab] = useState<'general' | 'proxy'>('general');
+  const [proxyManagerOpen, setProxyManagerOpen] = useState(false);
+  const [proxyQueuePaused, setProxyQueuePaused] = useState(false);
+  const [proxyPromptAssetIds, setProxyPromptAssetIds] = useState<string[]>([]);
+  const [desktopKitOpen, setDesktopKitOpen] = useState(false);
+  const [relinkOpen, setRelinkOpen] = useState(false);
+  const [importing, setImporting] = useState(false);
+  const [importError, setImportError] = useState<string | null>(null);
+  const [toast, setToast] = useState<string | null>(null);
+  const [recoveryCandidate, setRecoveryCandidate] = useState<ProjectData | null>(() => loadAutosave());
+
+  const [effectivePreviewRes, setEffectivePreviewRes] = useState<PreviewResolution>(
+    () => project.settings.previewResolution
+  );
+  const [chromaMaxDim, setChromaMaxDim] = useState<number>(
+    () => performanceManager.getBudget().chromaMaxDim
+  );
+  const maxHistoryRef = useRef<number>(performanceManager.getBudget().maxHistory);
+  const lastUserActivityRef = useRef<number>(0);
+
+  const projectFileInputRef = useRef<HTMLInputElement>(null);
+  const globalImportInputRef = useRef<HTMLInputElement>(null);
+  const mediaCacheRef = useRef(createMediaElementCache());
+  const projectRef = useRef(project);
+  projectRef.current = project;
+  const playTimeRef = useRef(currentTime);
+  if (!isPlaying) {
+    playTimeRef.current = currentTime;
+  }
+  const isPlayingRef = useRef(isPlaying);
+  isPlayingRef.current = isPlaying;
+  const exportOpenRef = useRef(exportOpen);
+  exportOpenRef.current = exportOpen;
+  const proxyQueuePausedRef = useRef(proxyQueuePaused);
+  proxyQueuePausedRef.current = proxyQueuePaused;
+  const proxyAbortMapRef = useRef(new Map<string, AbortController>());
+  const proxyQueueRef = useRef<string[]>([]);
+  const activeProxyJobsRef = useRef(new Set<string>());
+  const proxyHeightOverrideRef = useRef(new Map<string, number>());
+  const proxyPumpTimerRef = useRef<number | null>(null);
+  const isMountedRef = useRef(true);
+  const masterVolRef = useRef(masterVolume);
+  masterVolRef.current = masterVolume;
+  const masterMuteRef = useRef(masterMuted);
+  masterMuteRef.current = masterMuted;
+  const toastTimerRef = useRef<number | null>(null);
+
+  // Reusable lookup maps updated only when media or tracks change (never per frame)
+  const mediaMapRef = useRef<Map<string, MediaAsset>>(new Map());
+  useEffect(() => {
+    const map = new Map<string, MediaAsset>();
+    for (let i = 0; i < project.media.length; i++) {
+      map.set(project.media[i].id, project.media[i]);
+    }
+    mediaMapRef.current = map;
+  }, [project.media]);
+
+  const trackMapRef = useRef<Map<string, ProjectData['tracks'][number]>>(new Map());
+  const anySoloRef = useRef(false);
+  useEffect(() => {
+    const map = new Map<string, ProjectData['tracks'][number]>();
+    let solo = false;
+    for (let i = 0; i < project.tracks.length; i++) {
+      const t = project.tracks[i];
+      map.set(t.id, t);
+      if (t.solo) solo = true;
+    }
+    trackMapRef.current = map;
+    anySoloRef.current = solo;
+  }, [project.tracks]);
+
+  // Sync performanceManager with project settings and subscribe to adaptive budget updates (<=1 Hz)
+  useEffect(() => {
+    const budget = performanceManager.setMode(project.settings.performanceMode ?? 'auto');
+    maxHistoryRef.current = budget.maxHistory;
+    setChromaMaxDim(budget.chromaMaxDim);
+  }, [project.settings.performanceMode]);
+
+  useEffect(() => {
+    performanceManager.setBasePreviewRes(project.settings.previewResolution);
+    setEffectivePreviewRes(project.settings.previewResolution);
+  }, [project.settings.previewResolution]);
+
+  useEffect(() => {
+    return performanceManager.subscribe((snap) => {
+      maxHistoryRef.current = snap.budget.maxHistory;
+      setChromaMaxDim((prev) => (prev === snap.budget.chromaMaxDim ? prev : snap.budget.chromaMaxDim));
+      setEffectivePreviewRes((prev) =>
+        prev === snap.effectivePreviewRes ? prev : snap.effectivePreviewRes
+      );
+    });
+  }, []);
+
+  const showToast = useCallback((msg: string) => {
+    setToast(msg);
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => setToast(null), 2800);
+  }, []);
+
+  const totalDuration = useMemo(() => getProjectDuration(project), [project]);
+  const selectedClip = useMemo(
+    () => project.clips.find((c) => c.id === selectedClipId) || null,
+    [project.clips, selectedClipId]
+  );
+
+  const proxyGeneratingPct = useMemo(() => {
+    const active = project.media.find((m) => m.proxy?.status === 'generating');
+    if (!active?.proxy) return null;
+    return Math.round((active.proxy.progress || 0) * 100);
+  }, [project.media]);
+
+  // Dispose media cache, proxy controllers & object URLs on unmount
+  useEffect(() => {
+    isMountedRef.current = true;
+    const cache = mediaCacheRef.current;
+    const abortMap = proxyAbortMapRef.current;
+    return () => {
+      isMountedRef.current = false;
+      if (proxyPumpTimerRef.current) window.clearTimeout(proxyPumpTimerRef.current);
+      abortMap.forEach((ctrl) => ctrl.abort());
+      abortMap.clear();
+      proxyQueueRef.current = [];
+      disposeMediaElementCache(cache);
+      projectRef.current.media.forEach((m) => {
+        if (m.objectUrl) URL.revokeObjectURL(m.objectUrl);
+        if (m.proxy?.objectUrl) URL.revokeObjectURL(m.proxy.objectUrl);
+      });
+    };
+  }, []);
+
+  // Rehydrate cached proxies from IndexedDB for media assets with matching source fingerprints
+  const rehydrateCachedProxies = useCallback(async (mediaList: MediaAsset[]) => {
+    const candidates = mediaList.filter(
+      (m) => m.kind === 'video' && !m.missing && m.proxy?.cacheKey && !m.proxy?.objectUrl
+    );
+    if (candidates.length === 0) return;
+
+    let restoredCount = 0;
+    const updates = new Map<string, Partial<NonNullable<MediaAsset['proxy']>>>();
+
+    for (const asset of candidates) {
+      const cacheKey = asset.proxy?.cacheKey;
+      if (!cacheKey) continue;
+      const entry = await loadProxyBlob(cacheKey);
+      if (!isMountedRef.current) return;
+      if (!entry?.blob) {
+        updates.set(asset.id, { status: 'missing', objectUrl: undefined });
+        continue;
+      }
+      if (
+        asset.proxy?.sourceFingerprint &&
+        entry.sourceFingerprint !== asset.proxy.sourceFingerprint
+      ) {
+        updates.set(asset.id, { status: 'missing', objectUrl: undefined });
+        continue;
+      }
+      const objectUrl = URL.createObjectURL(entry.blob);
+      updates.set(asset.id, {
+        status: 'ready',
+        objectUrl,
+        width: entry.width,
+        height: entry.height,
+        codec: entry.codec,
+        fileSize: entry.fileSize,
+        progress: 1,
+        error: undefined,
+      });
+      restoredCount++;
+    }
+
+    if (updates.size > 0 && isMountedRef.current) {
+      setProject((prev) => ({
+        ...prev,
+        media: prev.media.map((m) => {
+          const patch = updates.get(m.id);
+          if (!patch) return m;
+          return {
+            ...m,
+            proxy: m.proxy ? { ...m.proxy, ...patch } : undefined,
+          };
+        }),
+      }));
+      if (restoredCount > 0) {
+        showToast(`Reconnected ${restoredCount} cached prox${restoredCount > 1 ? 'ies' : 'y'}`);
+      }
+    }
+  }, [showToast]);
+
+  // Low-RAM sequential proxy generation queue runner
+  const pumpProxyQueue = useCallback(() => {
+    if (!isMountedRef.current) return;
+    if (proxyPumpTimerRef.current) {
+      window.clearTimeout(proxyPumpTimerRef.current);
+      proxyPumpTimerRef.current = null;
+    }
+
+    const pxSettings = projectRef.current.settings.proxy;
+    const pausedByApp =
+      proxyQueuePausedRef.current ||
+      (pxSettings.pauseDuringPlayback && isPlayingRef.current) ||
+      (pxSettings.pauseDuringExport && exportOpenRef.current);
+
+    if (pausedByApp) {
+      if (proxyQueueRef.current.length > 0) {
+        proxyPumpTimerRef.current = window.setTimeout(pumpProxyQueue, 500);
+      }
+      return;
+    }
+
+    const maxJobs = clamp(pxSettings.maxConcurrentJobs || 1, 1, 2);
+    while (activeProxyJobsRef.current.size < maxJobs && proxyQueueRef.current.length > 0) {
+      const nextId = proxyQueueRef.current.shift()!;
+      if (activeProxyJobsRef.current.has(nextId)) continue;
+
+      const asset = projectRef.current.media.find((m) => m.id === nextId);
+      if (!asset || asset.kind !== 'video' || asset.missing || !asset.objectUrl) {
+        continue;
+      }
+
+      const previousProxy = asset.proxy ? { ...asset.proxy } : undefined;
+      const targetHeight = proxyHeightOverrideRef.current.get(nextId) || pxSettings.resolution || 360;
+      proxyHeightOverrideRef.current.delete(nextId);
+
+      const controller = new AbortController();
+      proxyAbortMapRef.current.set(nextId, controller);
+      activeProxyJobsRef.current.add(nextId);
+
+      setProject((prev) => ({
+        ...prev,
+        media: prev.media.map((m) =>
+          m.id === nextId
+            ? {
+                ...m,
+                proxy: {
+                  ...m.proxy,
+                  status: 'generating',
+                  progress: 0,
+                  error: undefined,
+                },
+              }
+            : m
+        ),
+      }));
+
+      let lastPct = -1;
+      generateProxyVideo(
+        asset,
+        {
+          targetHeight,
+          codec: pxSettings.codec,
+          storageLocation: pxSettings.storageLocation,
+          shouldPause: () => {
+            const cur = projectRef.current.settings.proxy;
+            const recentlyActive = Date.now() - lastUserActivityRef.current < 1500;
+            return (
+              proxyQueuePausedRef.current ||
+              recentlyActive ||
+              (cur.pauseDuringPlayback && isPlayingRef.current) ||
+              (cur.pauseDuringExport && exportOpenRef.current)
+            );
+          },
+        },
+        (pct) => {
+          if (!isMountedRef.current) return;
+          if (pct < 1 && pct - lastPct < 0.025) return;
+          lastPct = pct;
+          setProject((prev) => ({
+            ...prev,
+            media: prev.media.map((m) =>
+              m.id === nextId && m.proxy?.status === 'generating'
+                ? { ...m, proxy: { ...m.proxy, progress: pct } }
+                : m
+            ),
+          }));
+        },
+        controller.signal
+      )
+        .then(async (result) => {
+          if (!isMountedRef.current) {
+            URL.revokeObjectURL(result.objectUrl);
+            return;
+          }
+          if (previousProxy?.objectUrl && previousProxy.objectUrl !== result.objectUrl) {
+            URL.revokeObjectURL(previousProxy.objectUrl);
+          }
+          setProject((prev) => ({
+            ...prev,
+            media: prev.media.map((m) =>
+              m.id === nextId
+                ? {
+                    ...m,
+                    proxy: {
+                      status: 'ready',
+                      cacheKey: result.cacheKey,
+                      sourceFingerprint: result.sourceFingerprint,
+                      objectUrl: result.objectUrl,
+                      width: result.width,
+                      height: result.height,
+                      codec: result.codec,
+                      fileSize: result.fileSize,
+                      storageLocation: result.storageLocation,
+                      progress: 1,
+                      error: undefined,
+                      createdAt: new Date().toISOString(),
+                    },
+                  }
+                : m
+            ),
+          }));
+          setUnsaved(true);
+          showToast(`Proxy ready for "${asset.name}" (${result.height}p)`);
+
+          if (projectRef.current.settings.proxy.autoCleanup) {
+            const protectedKeys = new Set<string>();
+            projectRef.current.media.forEach((m) => {
+              if (m.proxy?.cacheKey) protectedKeys.add(m.proxy.cacheKey);
+            });
+            protectedKeys.add(result.cacheKey);
+            await enforceCacheLimit(projectRef.current.settings.proxy.maxCacheMB, protectedKeys);
+          }
+        })
+        .catch((err) => {
+          if (!isMountedRef.current) return;
+          const aborted = controller.signal.aborted;
+          const message = err instanceof Error ? err.message : 'Proxy generation failed.';
+          setProject((prev) => ({
+            ...prev,
+            media: prev.media.map((m) => {
+              if (m.id !== nextId) return m;
+              if (aborted) {
+                return {
+                  ...m,
+                  proxy:
+                    previousProxy?.status === 'ready' && previousProxy.objectUrl
+                      ? previousProxy
+                      : { status: 'not_generated', progress: 0 },
+                };
+              }
+              return {
+                ...m,
+                proxy: {
+                  ...m.proxy,
+                  status: 'failed',
+                  progress: 0,
+                  error: message,
+                },
+              };
+            }),
+          }));
+          if (!aborted) showToast(`Proxy failed for "${asset.name}"`);
+        })
+        .finally(() => {
+          proxyAbortMapRef.current.delete(nextId);
+          activeProxyJobsRef.current.delete(nextId);
+          if (isMountedRef.current) {
+            pumpProxyQueue();
+          }
+        });
+    }
+  }, [showToast]);
+
+  const enqueueProxyGeneration = useCallback(
+    (mediaId: string, heightOverride?: number) => {
+      const asset = projectRef.current.media.find((m) => m.id === mediaId);
+      if (!asset || asset.kind !== 'video') {
+        showToast('Proxies apply to video clips only');
+        return;
+      }
+      if (asset.missing || !asset.objectUrl) {
+        showToast('Relink missing original media first');
+        return;
+      }
+      if (heightOverride) proxyHeightOverrideRef.current.set(mediaId, heightOverride);
+      if (activeProxyJobsRef.current.has(mediaId)) return;
+      if (!proxyQueueRef.current.includes(mediaId)) {
+        proxyQueueRef.current.push(mediaId);
+      }
+      setProject((prev) => ({
+        ...prev,
+        media: prev.media.map((m) =>
+          m.id === mediaId
+            ? {
+                ...m,
+                proxy: {
+                  ...m.proxy,
+                  status: 'queued',
+                  progress: 0,
+                  error: undefined,
+                },
+              }
+            : m
+        ),
+      }));
+      pumpProxyQueue();
+    },
+    [pumpProxyQueue, showToast]
+  );
+
+  const handleCancelProxy = useCallback((mediaId: string) => {
+    const qIdx = proxyQueueRef.current.indexOf(mediaId);
+    if (qIdx >= 0) {
+      proxyQueueRef.current.splice(qIdx, 1);
+      proxyHeightOverrideRef.current.delete(mediaId);
+      setProject((prev) => ({
+        ...prev,
+        media: prev.media.map((m) =>
+          m.id === mediaId && m.proxy?.status === 'queued'
+            ? {
+                ...m,
+                proxy:
+                  m.proxy.cacheKey && m.proxy.objectUrl
+                    ? { ...m.proxy, status: 'ready' }
+                    : { status: 'not_generated', progress: 0 },
+              }
+            : m
+        ),
+      }));
+      return;
+    }
+    const ctrl = proxyAbortMapRef.current.get(mediaId);
+    if (ctrl) ctrl.abort();
+  }, []);
+
+  const handleDeleteProxy = useCallback(
+    async (mediaId: string) => {
+      const target = projectRef.current.media.find((m) => m.id === mediaId);
+      if (!target) return;
+      const cacheKey = target.proxy?.cacheKey;
+      if (target.proxy?.objectUrl) URL.revokeObjectURL(target.proxy.objectUrl);
+      if (cacheKey) await deleteProxyBlob(cacheKey);
+      setProject((prev) => ({
+        ...prev,
+        media: prev.media.map((m) =>
+          m.id === mediaId ? { ...m, proxy: { status: 'not_generated' } } : m
+        ),
+      }));
+      setUnsaved(true);
+      showToast('Deleted cached proxy (original untouched)');
+    },
+    [showToast]
+  );
+
+  const handleGenerateAllMissingProxies = useCallback(() => {
+    const missing = projectRef.current.media.filter(
+      (m) =>
+        m.kind === 'video' &&
+        !m.missing &&
+        (!m.proxy ||
+          m.proxy.status === 'not_generated' ||
+          m.proxy.status === 'missing' ||
+          m.proxy.status === 'failed')
+    );
+    if (missing.length === 0) return;
+    missing.forEach((m) => enqueueProxyGeneration(m.id));
+    showToast(`Queued ${missing.length} prox${missing.length > 1 ? 'ies' : 'y'}`);
+  }, [enqueueProxyGeneration, showToast]);
+
+  const handleClearUnusedProxies = useCallback(async () => {
+    const activeKeys = new Set<string>();
+    projectRef.current.media.forEach((m) => {
+      if (m.proxy?.cacheKey) activeKeys.add(m.proxy.cacheKey);
+    });
+    const freedBytes = await clearUnusedProxies(activeKeys);
+    const mb = (freedBytes / (1024 * 1024)).toFixed(1);
+    showToast(freedBytes > 0 ? `Cleared ${mb} MB of unused cache` : 'No unused proxy cache found');
+  }, [showToast]);
+
+  // Kick queue back into action when pausing toggles off
+  useEffect(() => {
+    if (!proxyQueuePaused && !isPlaying && !exportOpen && proxyQueueRef.current.length > 0) {
+      pumpProxyQueue();
+    }
+  }, [proxyQueuePaused, isPlaying, exportOpen, pumpProxyQueue]);
+
+  // Autosave interval (skipped during active playback to prevent main-thread hitches)
+  useEffect(() => {
+    if (!unsaved) return;
+    const ms = Math.max(8, project.settings.autosaveSeconds) * 1000;
+    const timer = window.setInterval(() => {
+      if (isPlayingRef.current) return;
+      saveAutosave(projectRef.current);
+    }, ms);
+    return () => window.clearInterval(timer);
+  }, [unsaved, project.settings.autosaveSeconds]);
+
+  // History helper (uses dynamic budget.maxHistory to cap RAM on low-end PCs)
+  const commitChange = useCallback(
+    (updater: (prev: ProjectData) => ProjectData, recordHistory = true) => {
+      lastUserActivityRef.current = Date.now();
+      setProject((prev) => {
+        if (recordHistory) {
+          const cap = Math.max(10, maxHistoryRef.current || MAX_HISTORY);
+          setHistoryPast((past) => [...past.slice(-(cap - 1)), cloneProject(prev)]);
+          setHistoryFuture([]);
+        }
+        return updater(prev);
+      });
+      setUnsaved(true);
+    },
+    []
+  );
+
+  const beginHistoryBatch = useCallback(() => {
+    lastUserActivityRef.current = Date.now();
+    const cap = Math.max(10, maxHistoryRef.current || MAX_HISTORY);
+    setHistoryPast((past) => [...past.slice(-(cap - 1)), cloneProject(projectRef.current)]);
+    setHistoryFuture([]);
+    setUnsaved(true);
+  }, []);
+
+  const handleUndo = useCallback(() => {
+    const cap = Math.max(10, maxHistoryRef.current || MAX_HISTORY);
+    setHistoryPast((past) => {
+      if (past.length === 0) return past;
+      const previous = past[past.length - 1];
+      setHistoryFuture((fut) => [cloneProject(projectRef.current), ...fut.slice(0, cap - 1)]);
+      setProject(preserveLiveProxyState(previous, projectRef.current));
+      setUnsaved(true);
+      showToast('Undid last action');
+      return past.slice(0, -1);
+    });
+  }, [showToast]);
+
+  const handleRedo = useCallback(() => {
+    const cap = Math.max(10, maxHistoryRef.current || MAX_HISTORY);
+    setHistoryFuture((fut) => {
+      if (fut.length === 0) return fut;
+      const next = fut[0];
+      setHistoryPast((past) => [...past.slice(-(cap - 1)), cloneProject(projectRef.current)]);
+      setProject(preserveLiveProxyState(next, projectRef.current));
+      setUnsaved(true);
+      showToast('Redid action');
+      return fut.slice(1);
+    });
+  }, [showToast]);
+
+  // Sync active + lookahead HTML5 decoders only (strict LRU eviction enforces RAM budget)
+  const syncMediaElementsAt = useCallback((time: number, playing: boolean) => {
+    const p = projectRef.current;
+    const cache = mediaCacheRef.current;
+    const mediaMap = mediaMapRef.current;
+    const trackMap = trackMapRef.current;
+    const anySolo = anySoloRef.current;
+    const budget = performanceManager.getBudget();
+    const playbackMode: ProxyPlaybackMode = p.settings.proxy?.playbackMode ?? 'auto';
+    const lookahead = budget.lookaheadSec;
+
+    const protectedVideos = new Set<string>();
+    const protectedAudios = new Set<string>();
+    const protectedImages = new Set<string>();
+
+    const clips = p.clips;
+    for (let i = 0; i < clips.length; i++) {
+      const clip = clips[i];
+      if (!clip.mediaId || clip.kind === 'color' || clip.kind === 'text') continue;
+
+      const isActive = time >= clip.startTime && time <= clip.startTime + clip.duration;
+      const isUpcoming = !isActive && clip.startTime > time && clip.startTime - time <= lookahead;
+
+      if (clip.kind === 'image') {
+        if (isActive || isUpcoming) protectedImages.add(clip.mediaId);
+        continue;
+      }
+
+      if (!isActive && !isUpcoming) {
+        // Never instantiate decoders for inactive distant clips; just pause if already cached
+        const existing =
+          clip.kind === 'video' ? cache.videos.get(clip.id) : cache.audios.get(clip.id);
+        if (existing && !existing.paused) existing.pause();
+        continue;
+      }
+
+      const asset = mediaMap.get(clip.mediaId);
+      const track = trackMap.get(clip.trackId);
+      if (!asset || !track || asset.missing) continue;
+
+      if (clip.kind === 'video') protectedVideos.add(clip.id);
+      else protectedAudios.add(clip.id);
+
+      const preloadMode = isActive ? 'auto' : 'metadata';
+      const el =
+        clip.kind === 'video'
+          ? getOrCreateVideoElement(cache, clip.id, asset, playbackMode, false, preloadMode)
+          : getOrCreateAudioElement(cache, clip.id, asset, preloadMode);
+      if (!el) continue;
+
+      if (isActive) {
+        const localTime = clamp(time - clip.startTime, 0, clip.duration);
+        const targetSource = computeClipSourceTime(clip, localTime);
+        const drift = Math.abs(el.currentTime - targetSource);
+        if (!playing || clip.reversed || clip.freezeFrame || drift > 0.25) {
+          try {
+            el.currentTime = targetSource;
+          } catch {
+            // ignore before metadata ready
+          }
+        }
+        el.playbackRate = clamp(clip.speed, 0.25, 4);
+        const vol = computeClipEffectiveAudioVolume(
+          clip,
+          track,
+          localTime,
+          anySolo,
+          masterVolRef.current,
+          masterMuteRef.current
+        );
+        el.volume = vol;
+        el.muted = vol <= 0.001;
+        if (playing && !clip.reversed && !clip.freezeFrame && el.paused) {
+          el.play().catch(() => undefined);
+        } else if ((!playing || clip.reversed || clip.freezeFrame) && !el.paused) {
+          el.pause();
+        }
+      } else if (!el.paused) {
+        el.pause();
+      }
+    }
+
+    evictInactiveDecoders(
+      cache,
+      protectedVideos,
+      protectedAudios,
+      protectedImages,
+      budget.maxVideos,
+      budget.maxAudios,
+      budget.maxImages
+    );
+    performanceManager.setDecoderCounts(
+      cache.videos.size,
+      cache.audios.size,
+      cache.images.size
+    );
+  }, []);
+
+  // Playback rAF loop — updates playTimeRef at full FPS while throttling React UI re-renders
+  useEffect(() => {
+    if (!isPlaying) {
+      syncMediaElementsAt(playTimeRef.current, false);
+      return;
+    }
+
+    let rafId = 0;
+    let lastTs = performance.now();
+    let lastUiSyncTs = 0;
+
+    const step = (now: number) => {
+      const dt = Math.min(0.1, (now - lastTs) / 1000);
+      lastTs = now;
+      const duration = getProjectDuration(projectRef.current);
+      if (duration <= 0.01) {
+        setIsPlaying(false);
+        return;
+      }
+      let nextTime = playTimeRef.current + dt;
+      if (nextTime >= duration) {
+        nextTime = 0;
+        playTimeRef.current = 0;
+        setCurrentTime(0);
+        setIsPlaying(false);
+        syncMediaElementsAt(0, false);
+        return;
+      }
+      playTimeRef.current = nextTime;
+      syncMediaElementsAt(nextTime, true);
+
+      const uiSyncMs = performanceManager.getBudget().uiSyncMs;
+      if (now - lastUiSyncTs >= uiSyncMs) {
+        lastUiSyncTs = now;
+        setCurrentTime(nextTime);
+      }
+      rafId = requestAnimationFrame(step);
+    };
+
+    rafId = requestAnimationFrame(step);
+    return () => cancelAnimationFrame(rafId);
+  }, [isPlaying, syncMediaElementsAt]);
+
+  const handleSeek = useCallback(
+    (time: number) => {
+      lastUserActivityRef.current = Date.now();
+      const safe = Math.max(0, time);
+      playTimeRef.current = safe;
+      setCurrentTime(safe);
+      syncMediaElementsAt(safe, isPlayingRef.current);
+    },
+    [syncMediaElementsAt]
+  );
+
+  const handleTogglePlay = useCallback(() => {
+    if (getProjectDuration(projectRef.current) <= 0.01) return;
+    setIsPlaying((prev) => {
+      const next = !prev;
+      if (next && playTimeRef.current >= getProjectDuration(projectRef.current) - 0.05) {
+        playTimeRef.current = 0;
+        setCurrentTime(0);
+      }
+      return next;
+    });
+  }, []);
+
+  const handleStepFrame = useCallback(
+    (direction: -1 | 1) => {
+      setIsPlaying(false);
+      const step = 1 / Math.max(12, projectRef.current.settings.fps);
+      handleSeek(Math.max(0, playTimeRef.current + direction * step));
+    },
+    [handleSeek]
+  );
+
+  // Import local files
+  const handleImportFiles = useCallback(
+    async (files: FileList | File[]) => {
+      setImportError(null);
+      setImporting(true);
+      const list = Array.from(files);
+      const imported: MediaAsset[] = [];
+      const errors: string[] = [];
+
+      for (const file of list) {
+        try {
+          const asset = await importMediaFile(
+            file,
+            activeFolderId,
+            projectRef.current.settings.waveformSamples
+          );
+          imported.push(asset);
+        } catch (err) {
+          errors.push(err instanceof Error ? err.message : `Failed to import ${file.name}`);
+        }
+      }
+
+      if (imported.length > 0) {
+        commitChange((prev) => {
+          const nextMedia = [...prev.media, ...imported];
+          // Auto-place the first imported video on an empty timeline for frictionless start
+          const nextClips = [...prev.clips];
+          if (prev.clips.length === 0) {
+            const first = imported[0];
+            const targetTrack =
+              first.kind === 'audio'
+                ? prev.tracks.find((t) => t.kind === 'audio')
+                : prev.tracks.find((t) => t.kind === 'video');
+            if (targetTrack) {
+              nextClips.push({
+                id: uid('clip'),
+                trackId: targetTrack.id,
+                mediaId: first.id,
+                kind: first.kind,
+                name: first.name,
+                startTime: 0,
+                duration: first.duration,
+                sourceStart: 0,
+                sourceDuration: first.duration,
+                speed: 1,
+                reversed: false,
+                freezeFrame: false,
+                volume: 1,
+                pan: 0,
+                muted: false,
+                fadeIn: 0,
+                fadeOut: 0,
+                transform: defaultTransform(),
+                effects: defaultEffects(),
+                transitionIn: { type: 'none', duration: 0.6 },
+                transitionOut: { type: 'none', duration: 0.6 },
+                keyframes: {},
+                color: first.color,
+              });
+            }
+          }
+          return { ...prev, media: nextMedia, clips: nextClips };
+        });
+        showToast(`Imported ${imported.length} file${imported.length > 1 ? 's' : ''}`);
+
+        // Trigger automatic proxy generation or non-blocking recommendation banner
+        const pxCfg = projectRef.current.settings.proxy;
+        const recommendedIds = imported
+          .filter((asset) => asset.kind === 'video' && estimateProxyBenefit(asset).recommended)
+          .map((asset) => asset.id);
+        if (recommendedIds.length > 0) {
+          if (pxCfg.autoGenerate) {
+            window.setTimeout(() => {
+              recommendedIds.forEach((id) => enqueueProxyGeneration(id));
+            }, 80);
+          } else if (pxCfg.promptOnHighRes) {
+            setProxyPromptAssetIds((prev) => Array.from(new Set([...prev, ...recommendedIds])));
+          }
+        }
+      }
+      if (errors.length > 0) {
+        setImportError(errors[0]);
+      }
+      setImporting(false);
+    },
+    [activeFolderId, commitChange, enqueueProxyGeneration, showToast]
+  );
+
+  // Add clip from media asset to a compatible track
+  const addAssetToTrack = useCallback(
+    (asset: MediaAsset, trackId?: string, startTime?: number) => {
+      commitChange((prev) => {
+        let track = trackId ? prev.tracks.find((t) => t.id === trackId) : undefined;
+        if (!track) {
+          if (asset.kind === 'audio') track = prev.tracks.find((t) => t.kind === 'audio');
+          else if (asset.kind === 'image')
+            track =
+              prev.tracks.find((t) => t.kind === 'video') ||
+              prev.tracks.find((t) => t.kind === 'overlay');
+          else track = prev.tracks.find((t) => t.kind === 'video');
+        }
+        if (!track) return prev;
+
+        const existingEnd = prev.clips
+          .filter((c) => c.trackId === track!.id)
+          .reduce((max, c) => Math.max(max, c.startTime + c.duration), 0);
+
+        const newClip: TimelineClip = {
+          id: uid('clip'),
+          trackId: track.id,
+          mediaId: asset.id,
+          kind: asset.kind,
+          name: asset.name,
+          startTime: startTime !== undefined ? Math.max(0, startTime) : existingEnd,
+          duration: asset.duration,
+          sourceStart: 0,
+          sourceDuration: asset.duration,
+          speed: 1,
+          reversed: false,
+          freezeFrame: false,
+          volume: 1,
+          pan: 0,
+          muted: false,
+          fadeIn: 0,
+          fadeOut: 0,
+          transform: defaultTransform(),
+          effects: defaultEffects(),
+          transitionIn: { type: 'none', duration: 0.6 },
+          transitionOut: { type: 'none', duration: 0.6 },
+          keyframes: {},
+          color: asset.color,
+        };
+        setSelectedClipId(newClip.id);
+        return { ...prev, clips: [...prev.clips, newClip] };
+      });
+    },
+    [commitChange]
+  );
+
+  const handleAddColorMatte = useCallback(
+    (color: string, name: string) => {
+      const asset = createColorMatteAsset(color, name, activeFolderId);
+      commitChange((prev) => {
+        const track = prev.tracks.find((t) => t.kind === 'video');
+        const clips = [...prev.clips];
+        if (track) {
+          const clip: TimelineClip = {
+            id: uid('clip'),
+            trackId: track.id,
+            mediaId: asset.id,
+            kind: 'color',
+            name: asset.name,
+            startTime: currentTime,
+            duration: 5,
+            sourceStart: 0,
+            sourceDuration: 60,
+            speed: 1,
+            reversed: false,
+            freezeFrame: false,
+            volume: 0,
+            pan: 0,
+            muted: true,
+            fadeIn: 0,
+            fadeOut: 0,
+            transform: defaultTransform(),
+            effects: defaultEffects(),
+            transitionIn: { type: 'none', duration: 0.6 },
+            transitionOut: { type: 'none', duration: 0.6 },
+            keyframes: {},
+            color,
+          };
+          clips.push(clip);
+          setSelectedClipId(clip.id);
+        }
+        return { ...prev, media: [...prev.media, asset], clips };
+      });
+    },
+    [activeFolderId, commitChange, currentTime]
+  );
+
+  const handleAddTextClip = useCallback(
+    (
+      presetName: string,
+      stylePatch: Partial<TextStyle>,
+      options?: { transform?: Partial<ClipTransform>; duration?: number; startTime?: number }
+    ) => {
+      commitChange((prev) => {
+        let track = prev.tracks.find((t) => t.kind === 'text');
+        const tracks = [...prev.tracks];
+        if (!track) {
+          track = {
+            id: uid('track-text'),
+            name: 'Text 1',
+            kind: 'text',
+            visible: true,
+            locked: false,
+            muted: false,
+            solo: false,
+          };
+          tracks.unshift(track);
+        }
+        const style = { ...defaultTextStyle(presetName), ...stylePatch };
+        const duration = Math.max(0.4, options?.duration ?? 4);
+        const clip: TimelineClip = {
+          id: uid('txt'),
+          trackId: track.id,
+          mediaId: null,
+          kind: 'text',
+          name: style.text.slice(0, 24),
+          startTime: options?.startTime ?? currentTime,
+          duration,
+          sourceStart: 0,
+          sourceDuration: Math.max(60, duration),
+          speed: 1,
+          reversed: false,
+          freezeFrame: false,
+          volume: 0,
+          pan: 0,
+          muted: true,
+          fadeIn: 0,
+          fadeOut: 0,
+          transform: { ...defaultTransform(), ...(options?.transform || {}) },
+          effects: defaultEffects(),
+          transitionIn: { type: 'none', duration: 0.4 },
+          transitionOut: { type: 'none', duration: 0.4 },
+          keyframes: {},
+          textStyle: style,
+        };
+        setSelectedClipId(clip.id);
+        return { ...prev, tracks, clips: [...prev.clips, clip] };
+      });
+    },
+    [commitChange, currentTime]
+  );
+
+  const handleAddGradientMatte = useCallback(
+    (name: string, start: string, end: string, angle: number) => {
+      commitChange((prev) => {
+        let videoTrack = prev.tracks.find((t) => t.kind === 'video');
+        const tracks = [...prev.tracks];
+        if (!videoTrack) {
+          videoTrack = {
+            id: uid('track-video'),
+            name: 'Video 1',
+            kind: 'video',
+            visible: true,
+            locked: false,
+            muted: false,
+            solo: false,
+          };
+          tracks.push(videoTrack);
+        }
+        const clip: TimelineClip = {
+          id: uid('grad'),
+          trackId: videoTrack.id,
+          mediaId: null,
+          kind: 'color',
+          name,
+          startTime: currentTime,
+          duration: 5,
+          sourceStart: 0,
+          sourceDuration: 60,
+          speed: 1,
+          reversed: false,
+          freezeFrame: false,
+          volume: 0,
+          pan: 0,
+          muted: true,
+          fadeIn: 0,
+          fadeOut: 0,
+          transform: defaultTransform(),
+          effects: defaultEffects(),
+          transitionIn: { type: 'none', duration: 0.4 },
+          transitionOut: { type: 'none', duration: 0.4 },
+          keyframes: {},
+          color: start,
+          colorGradient: { start, end, angle },
+        };
+        setSelectedClipId(clip.id);
+        return { ...prev, tracks, clips: [...prev.clips, clip] };
+      });
+      showToast(`Added "${name}" gradient background`);
+    },
+    [commitChange, currentTime, showToast]
+  );
+
+  const handleAddTitleCard = useCallback(
+    (template: TitleCardTemplate) => {
+      commitChange((prev) => {
+        const tracks = [...prev.tracks];
+        const newClips: TimelineClip[] = [];
+        const baseStart = currentTime;
+
+        if (template.background) {
+          let bgTrack = tracks.find((t) => t.kind === 'video');
+          if (!bgTrack) {
+            bgTrack = {
+              id: uid('track-video'),
+              name: 'Video 1',
+              kind: 'video',
+              visible: true,
+              locked: false,
+              muted: false,
+              solo: false,
+            };
+            tracks.push(bgTrack);
+          }
+          newClips.push({
+            id: uid('cardbg'),
+            trackId: bgTrack.id,
+            mediaId: null,
+            kind: 'color',
+            name: template.background.name,
+            startTime: baseStart,
+            duration: template.duration,
+            sourceStart: 0,
+            sourceDuration: template.duration,
+            speed: 1,
+            reversed: false,
+            freezeFrame: false,
+            volume: 0,
+            pan: 0,
+            muted: true,
+            fadeIn: 0,
+            fadeOut: 0,
+            transform: defaultTransform(),
+            effects: defaultEffects(),
+            transitionIn: { type: 'crossDissolve', duration: 0.4 },
+            transitionOut: { type: 'crossDissolve', duration: 0.4 },
+            keyframes: {},
+            color: template.background.color,
+            colorGradient: template.background.gradient,
+          });
+        }
+
+        // Ensure enough text tracks so each layer stays independently editable & layered
+        const existingTextTracks = tracks.filter((t) => t.kind === 'text');
+        while (existingTextTracks.length < template.layers.length) {
+          const t = {
+            id: uid('track-text'),
+            name: `Text ${existingTextTracks.length + 1}`,
+            kind: 'text' as TrackKind,
+            visible: true,
+            locked: false,
+            muted: false,
+            solo: false,
+          };
+          tracks.unshift(t);
+          existingTextTracks.unshift(t);
+        }
+
+        template.layers.forEach((layer, idx) => {
+          const targetTrack = existingTextTracks[existingTextTracks.length - 1 - idx];
+          const style = { ...defaultTextStyle(layer.name), ...layer.style };
+          newClips.push({
+            id: uid('txt'),
+            trackId: targetTrack.id,
+            mediaId: null,
+            kind: 'text',
+            name: layer.name,
+            startTime: baseStart + (layer.startOffset ?? 0),
+            duration: layer.duration ?? template.duration - (layer.startOffset ?? 0),
+            sourceStart: 0,
+            sourceDuration: 60,
+            speed: 1,
+            reversed: false,
+            freezeFrame: false,
+            volume: 0,
+            pan: 0,
+            muted: true,
+            fadeIn: 0,
+            fadeOut: 0,
+            transform: { ...defaultTransform(), ...(layer.transform || {}) },
+            effects: defaultEffects(),
+            transitionIn: { type: 'none', duration: 0.3 },
+            transitionOut: { type: 'none', duration: 0.3 },
+            keyframes: {},
+            textStyle: style,
+          });
+        });
+
+        const lastCreated = newClips[newClips.length - 1];
+        if (lastCreated) setSelectedClipId(lastCreated.id);
+        return { ...prev, tracks, clips: [...prev.clips, ...newClips] };
+      });
+      showToast(`Added "${template.name}" (${template.layers.length} editable layers)`);
+    },
+    [commitChange, currentTime, showToast]
+  );
+
+  const handleImportSrt = useCallback(
+    async (file: File) => {
+      try {
+        const subs = await parseSubtitleFile(file);
+        if (subs.length === 0) {
+          setImportError('No valid subtitle entries found in this SRT/VTT file.');
+          return;
+        }
+        commitChange((prev) => {
+          let track = prev.tracks.find((t) => t.kind === 'text');
+          const tracks = [...prev.tracks];
+          if (!track) {
+            track = {
+              id: uid('track-text'),
+              name: 'Subtitles',
+              kind: 'text',
+              visible: true,
+              locked: false,
+              muted: false,
+              solo: false,
+            };
+            tracks.unshift(track);
+          }
+          const newClips: TimelineClip[] = subs.map((s) => ({
+            id: uid('sub'),
+            trackId: track!.id,
+            mediaId: null,
+            kind: 'text',
+            name: s.text.slice(0, 24),
+            startTime: s.startTime,
+            duration: s.duration,
+            sourceStart: 0,
+            sourceDuration: s.duration,
+            speed: 1,
+            reversed: false,
+            freezeFrame: false,
+            volume: 0,
+            pan: 0,
+            muted: true,
+            fadeIn: 0,
+            fadeOut: 0,
+            transform: { ...defaultTransform(), positionY: 36 },
+            effects: defaultEffects(),
+            transitionIn: { type: 'none', duration: 0.2 },
+            transitionOut: { type: 'none', duration: 0.2 },
+            keyframes: {},
+            textStyle: {
+              ...defaultTextStyle(s.text),
+              fontFamily: 'Inter',
+              fontSize: 32,
+              fontWeight: 600,
+              backgroundEnabled: true,
+              backgroundOpacity: 0.72,
+              shadow: false,
+              animation: 'fade',
+              animationDuration: 0.2,
+              isSubtitle: true,
+              role: 'subtitle',
+            },
+          }));
+          return { ...prev, tracks, clips: [...prev.clips, ...newClips] };
+        });
+        showToast(`Imported ${subs.length} subtitle captions`);
+      } catch {
+        setImportError('Could not read subtitle file (.srt or .vtt).');
+      }
+    },
+    [commitChange, showToast]
+  );
+
+  // Editing operations
+  const handleSplitAtPlayhead = useCallback(() => {
+    const p = projectRef.current;
+    const t = playTimeRef.current;
+    const target =
+      (selectedClipId
+        ? p.clips.find(
+            (c) => c.id === selectedClipId && t > c.startTime + 0.08 && t < c.startTime + c.duration - 0.08
+          )
+        : undefined) ||
+      p.clips.find((c) => t > c.startTime + 0.08 && t < c.startTime + c.duration - 0.08);
+
+    if (!target) {
+      showToast('Place playhead inside a clip to split');
+      return;
+    }
+
+    commitChange((prev) => {
+      const clip = prev.clips.find((c) => c.id === target.id);
+      if (!clip) return prev;
+      const firstDuration = t - clip.startTime;
+      const secondDuration = clip.duration - firstDuration;
+      // Preserve & remap keyframes cleanly across both halves
+      const kfsFirst: TimelineClip['keyframes'] = {};
+      const kfsSecond: TimelineClip['keyframes'] = {};
+      for (const [prop, list] of Object.entries(clip.keyframes)) {
+        if (!list) continue;
+        const a = list.filter((k) => k.time <= firstDuration).map((k) => ({ ...k }));
+        const b = list
+          .filter((k) => k.time >= firstDuration)
+          .map((k) => ({ ...k, id: uid('kf'), time: Number((k.time - firstDuration).toFixed(3)) }));
+        if (a.length > 0) kfsFirst[prop as KeyframeProperty] = a;
+        if (b.length > 0) kfsSecond[prop as KeyframeProperty] = b;
+      }
+      const first: TimelineClip = { ...clip, duration: firstDuration, keyframes: kfsFirst };
+      const second: TimelineClip = {
+        ...clip,
+        id: uid('clip'),
+        startTime: t,
+        duration: secondDuration,
+        sourceStart: clip.sourceStart + firstDuration * clip.speed,
+        transform: { ...clip.transform },
+        effects: { ...clip.effects },
+        transitionIn: { ...clip.transitionIn },
+        transitionOut: { ...clip.transitionOut },
+        keyframes: kfsSecond,
+        textStyle: clip.textStyle
+          ? {
+              ...clip.textStyle,
+              wordTimings: clip.textStyle.wordTimings
+                ?.filter((wt) => wt.end > firstDuration)
+                .map((wt) => ({
+                  ...wt,
+                  start: Math.max(0, Number((wt.start - firstDuration).toFixed(3))),
+                  end: Number((wt.end - firstDuration).toFixed(3)),
+                })),
+            }
+          : undefined,
+        colorGradient: clip.colorGradient ? { ...clip.colorGradient } : undefined,
+      };
+      setSelectedClipId(second.id);
+      return {
+        ...prev,
+        clips: prev.clips.flatMap((c) => (c.id === clip.id ? [first, second] : [c])),
+      };
+    });
+    showToast('Split clip at playhead');
+  }, [commitChange, selectedClipId, showToast]);
+
+  const handleDeleteSelected = useCallback(() => {
+    if (!selectedClipId) return;
+    commitChange((prev) => ({
+      ...prev,
+      clips: prev.clips.filter((c) => c.id !== selectedClipId),
+    }));
+    setSelectedClipId(null);
+    showToast('Clip removed');
+  }, [commitChange, selectedClipId, showToast]);
+
+  const cloneSingleClip = (src: TimelineClip, startTime: number): TimelineClip => ({
+    ...src,
+    id: uid('clip'),
+    startTime,
+    transform: { ...src.transform },
+    effects: { ...src.effects },
+    transitionIn: { ...src.transitionIn },
+    transitionOut: { ...src.transitionOut },
+    keyframes: Object.fromEntries(
+      Object.entries(src.keyframes).map(([k, arr]) => [
+        k,
+        arr ? arr.map((kf) => ({ ...kf, id: uid('kf'), bezier: kf.bezier ? [...kf.bezier] as [number, number, number, number] : undefined })) : [],
+      ])
+    ),
+    textStyle: src.textStyle
+      ? {
+          ...src.textStyle,
+          wordTimings: src.textStyle.wordTimings ? src.textStyle.wordTimings.map((wt) => ({ ...wt })) : undefined,
+        }
+      : undefined,
+    colorGradient: src.colorGradient ? { ...src.colorGradient } : undefined,
+  });
+
+  const handleDuplicateSelected = useCallback(() => {
+    if (!selectedClipId) return;
+    commitChange((prev) => {
+      const src = prev.clips.find((c) => c.id === selectedClipId);
+      if (!src) return prev;
+      const copy = cloneSingleClip(src, src.startTime + src.duration);
+      setSelectedClipId(copy.id);
+      return { ...prev, clips: [...prev.clips, copy] };
+    });
+  }, [commitChange, selectedClipId]);
+
+  const handleCopySelected = useCallback(() => {
+    if (!selectedClipId) return;
+    const src = projectRef.current.clips.find((c) => c.id === selectedClipId);
+    if (!src) return;
+    clipboardClipRef.current = cloneSingleClip(src, src.startTime);
+    showToast(`Copied "${src.name}"`);
+  }, [selectedClipId, showToast]);
+
+  const handlePasteClip = useCallback(() => {
+    const clip = clipboardClipRef.current;
+    if (!clip) return;
+    const copy = cloneSingleClip(clip, playTimeRef.current);
+    commitChange((prev) => ({
+      ...prev,
+      clips: [...prev.clips, copy],
+    }));
+    setSelectedClipId(copy.id);
+    showToast(`Pasted "${copy.name}"`);
+  }, [commitChange, showToast]);
+
+  const handleUpdateGuides = useCallback(
+    (patch: Partial<GuideSettings>) => {
+      commitChange(
+        (prev) => ({
+          ...prev,
+          settings: {
+            ...prev.settings,
+            guides: { ...defaultGuides(), ...(prev.settings.guides || {}), ...patch },
+          },
+        }),
+        false
+      );
+    },
+    [commitChange]
+  );
+
+  const handleMoveTextPosition = useCallback(
+    (clipId: string, posX: number, posY: number) => {
+      setProject((prev) => ({
+        ...prev,
+        clips: prev.clips.map((c) =>
+          c.id === clipId ? { ...c, transform: { ...c.transform, positionX: posX, positionY: posY } } : c
+        ),
+      }));
+      setUnsaved(true);
+    },
+    []
+  );
+
+  const handleToggleFreeze = useCallback(
+    (clipId: string) => {
+      commitChange((prev) => ({
+        ...prev,
+        clips: prev.clips.map((c) => {
+          if (c.id !== clipId) return c;
+          if (!c.freezeFrame) {
+            const localTime = clamp(playTimeRef.current - c.startTime, 0, c.duration);
+            const freezeAt = computeClipSourceTime(c, localTime);
+            return { ...c, freezeFrame: true, sourceStart: freezeAt };
+          }
+          return { ...c, freezeFrame: false };
+        }),
+      }));
+    },
+    [commitChange]
+  );
+
+  const handleDetachAudio = useCallback(
+    (clipId: string) => {
+      commitChange((prev) => {
+        const src = prev.clips.find((c) => c.id === clipId);
+        if (!src || src.kind !== 'video' || !src.mediaId) return prev;
+        let audioTrack = prev.tracks.find((t) => t.kind === 'audio');
+        const tracks = [...prev.tracks];
+        if (!audioTrack) {
+          audioTrack = {
+            id: uid('track-audio'),
+            name: 'Audio 1',
+            kind: 'audio',
+            visible: true,
+            locked: false,
+            muted: false,
+            solo: false,
+          };
+          tracks.push(audioTrack);
+        }
+        const extracted: TimelineClip = {
+          ...src,
+          id: uid('aud'),
+          trackId: audioTrack.id,
+          kind: 'audio',
+          name: `${src.name} (Audio)`,
+          muted: false,
+        };
+        const updatedClips = prev.clips.map((c) => (c.id === src.id ? { ...c, muted: true } : c));
+        return { ...prev, tracks, clips: [...updatedClips, extracted] };
+      });
+      showToast('Extracted audio to Audio track');
+    },
+    [commitChange, showToast]
+  );
+
+  const handleUpdateClip = useCallback(
+    (clipId: string, updater: (clip: TimelineClip) => TimelineClip, recordHistory = false) => {
+      commitChange(
+        (prev) => ({
+          ...prev,
+          clips: prev.clips.map((c) => (c.id === clipId ? updater(c) : c)),
+        }),
+        recordHistory
+      );
+    },
+    [commitChange]
+  );
+
+  // Exit crop mode or keyframe drawer if the selected clip changes or is removed
+  useEffect(() => {
+    if (cropMode && (!selectedClipId || preCropSnapshotRef.current?.clipId !== selectedClipId)) {
+      setCropMode(false);
+      preCropSnapshotRef.current = null;
+    }
+    if (keyframeDrawerOpen && !selectedClipId) {
+      setKeyframeDrawerOpen(false);
+    }
+  }, [cropMode, keyframeDrawerOpen, selectedClipId]);
+
+  const handleToggleKeyframeDrawer = useCallback(() => {
+    if (!keyframeDrawerOpen && !selectedClipId) {
+      showToast('Select a clip to edit keyframes');
+      return;
+    }
+    setKeyframeDrawerOpen((prev) => !prev);
+  }, [keyframeDrawerOpen, selectedClipId, showToast]);
+
+  const handleApplyAnimationPreset = useCallback(
+    (presetId: string) => {
+      if (!selectedClipId) return;
+      const preset = ANIMATION_PRESETS.find((p) => p.id === presetId);
+      if (!preset) return;
+      commitChange((prev) => ({
+        ...prev,
+        clips: prev.clips.map((c) => {
+          if (c.id !== selectedClipId) return c;
+          const built = preset.build(c.duration);
+          const nextKeyframes = { ...c.keyframes };
+          const nextDisabled = (c.disabledAnimationProps || []).filter(
+            (prop) => !(prop in built)
+          );
+          for (const [prop, list] of Object.entries(built)) {
+            if (list) nextKeyframes[prop as KeyframeProperty] = list;
+          }
+          return {
+            ...c,
+            keyframes: nextKeyframes,
+            disabledAnimationProps: nextDisabled,
+          };
+        }),
+      }));
+      showToast(`Applied "${preset.name}" animation`);
+    },
+    [commitChange, selectedClipId, showToast]
+  );
+
+  const handleToggleCropMode = useCallback(() => {
+    if (cropMode) {
+      // Clicking Crop button again applies current changes
+      setCropMode(false);
+      preCropSnapshotRef.current = null;
+      return;
+    }
+    const p = projectRef.current;
+    const target = p.clips.find((c) => c.id === selectedClipId);
+    if (!target || target.kind === 'audio' || target.kind === 'text') {
+      showToast('Select a video, image, or color clip to crop');
+      return;
+    }
+    setIsPlaying(false);
+    // Ensure playhead rests inside the selected clip so user sees its live frame immediately
+    let viewTime = playTimeRef.current;
+    if (viewTime < target.startTime || viewTime > target.startTime + target.duration) {
+      viewTime = target.startTime + target.duration * 0.5;
+      playTimeRef.current = viewTime;
+      setCurrentTime(viewTime);
+      syncMediaElementsAt(viewTime, false);
+    }
+    preCropSnapshotRef.current = { clipId: target.id, transform: { ...target.transform } };
+
+    // If clip has crop keyframes, seed interactive handles from the evaluated crop at the current frame
+    const hasCropKf =
+      (target.keyframes.cropX?.length || 0) > 0 ||
+      (target.keyframes.cropY?.length || 0) > 0 ||
+      (target.keyframes.cropWidth?.length || 0) > 0 ||
+      (target.keyframes.cropHeight?.length || 0) > 0;
+    if (hasCropKf) {
+      const ev = evaluateTransform(target, clamp(viewTime - target.startTime, 0, target.duration));
+      setProject((prev) => ({
+        ...prev,
+        clips: prev.clips.map((c) =>
+          c.id === target.id
+            ? {
+                ...c,
+                transform: {
+                  ...c.transform,
+                  cropX: clamp(ev.cropX, 0, 95),
+                  cropY: clamp(ev.cropY, 0, 95),
+                  cropWidth: clamp(ev.cropWidth, 5, 100 - clamp(ev.cropX, 0, 95)),
+                  cropHeight: clamp(ev.cropHeight, 5, 100 - clamp(ev.cropY, 0, 95)),
+                },
+              }
+            : c
+        ),
+      }));
+    }
+    setCropMode(true);
+  }, [cropMode, selectedClipId, showToast, syncMediaElementsAt]);
+
+  const handleApplyCrop = useCallback(() => {
+    const snap = preCropSnapshotRef.current;
+    if (snap) {
+      setHistoryPast((past) => [
+        ...past.slice(-(MAX_HISTORY - 1)),
+        cloneProject({
+          ...projectRef.current,
+          clips: projectRef.current.clips.map((c) =>
+            c.id === snap.clipId ? { ...c, transform: { ...snap.transform } } : c
+          ),
+        }),
+      ]);
+      setHistoryFuture([]);
+      setUnsaved(true);
+    }
+    preCropSnapshotRef.current = null;
+    setCropMode(false);
+    showToast('Crop applied');
+  }, [showToast]);
+
+  const handleCancelCrop = useCallback(() => {
+    const snap = preCropSnapshotRef.current;
+    if (snap) {
+      setProject((prev) => ({
+        ...prev,
+        clips: prev.clips.map((c) =>
+          c.id === snap.clipId ? { ...c, transform: { ...snap.transform } } : c
+        ),
+      }));
+    }
+    preCropSnapshotRef.current = null;
+    setCropMode(false);
+    showToast('Crop canceled');
+  }, [showToast]);
+
+  const handleResetCrop = useCallback(() => {
+    if (!selectedClipId) return;
+    handleUpdateClip(selectedClipId, (c) => ({
+      ...c,
+      transform: {
+        ...c.transform,
+        cropX: 0,
+        cropY: 0,
+        cropWidth: 100,
+        cropHeight: 100,
+        cropAspect: 'original',
+        flipH: false,
+        flipV: false,
+        rotation: 0,
+      },
+    }));
+  }, [handleUpdateClip, selectedClipId]);
+
+  const handleChangeCropRect = useCallback(
+    (rect: CropRect) => {
+      if (!selectedClipId) return;
+      setProject((prev) => ({
+        ...prev,
+        clips: prev.clips.map((c) =>
+          c.id === selectedClipId
+            ? {
+                ...c,
+                transform: {
+                  ...c.transform,
+                  cropX: rect.x,
+                  cropY: rect.y,
+                  cropWidth: rect.width,
+                  cropHeight: rect.height,
+                },
+              }
+            : c
+        ),
+      }));
+      setUnsaved(true);
+    },
+    [selectedClipId]
+  );
+
+  const handleChangeCropAspect = useCallback(
+    (preset: CropAspectPreset) => {
+      if (!selectedClipId) return;
+      commitChange((prev) => {
+        const clip = prev.clips.find((c) => c.id === selectedClipId);
+        if (!clip) return prev;
+        const asset = clip.mediaId ? prev.media.find((m) => m.id === clip.mediaId) : undefined;
+        const natW = asset?.width || 1280;
+        const natH = asset?.height || 720;
+        const fitted = fitCropRectToAspect(
+          {
+            x: clip.transform.cropX ?? 0,
+            y: clip.transform.cropY ?? 0,
+            width: clip.transform.cropWidth ?? 100,
+            height: clip.transform.cropHeight ?? 100,
+          },
+          preset,
+          natW,
+          natH
+        );
+        return {
+          ...prev,
+          clips: prev.clips.map((c) =>
+            c.id === selectedClipId
+              ? {
+                  ...c,
+                  transform: {
+                    ...c.transform,
+                    cropAspect: preset,
+                    cropX: fitted.x,
+                    cropY: fitted.y,
+                    cropWidth: fitted.width,
+                    cropHeight: fitted.height,
+                  },
+                }
+              : c
+          ),
+        };
+      }, !cropMode);
+    },
+    [commitChange, cropMode, selectedClipId]
+  );
+
+  const handleStampCropKeyframe = useCallback(() => {
+    if (!selectedClipId) return;
+    commitChange((prev) => ({
+      ...prev,
+      clips: prev.clips.map((c) => {
+        if (c.id !== selectedClipId) return c;
+        const localTime = clamp(playTimeRef.current - c.startTime, 0, c.duration);
+        const cx = c.transform.cropX ?? 0;
+        const cy = c.transform.cropY ?? 0;
+        const cw = c.transform.cropWidth ?? 100;
+        const ch = c.transform.cropHeight ?? 100;
+        return {
+          ...c,
+          keyframes: {
+            ...c.keyframes,
+            cropX: upsertKeyframe(c.keyframes.cropX, { id: uid('kf'), time: localTime, value: cx, easing: 'easeInOut' }),
+            cropY: upsertKeyframe(c.keyframes.cropY, { id: uid('kf'), time: localTime, value: cy, easing: 'easeInOut' }),
+            cropWidth: upsertKeyframe(c.keyframes.cropWidth, { id: uid('kf'), time: localTime, value: cw, easing: 'easeInOut' }),
+            cropHeight: upsertKeyframe(c.keyframes.cropHeight, { id: uid('kf'), time: localTime, value: ch, easing: 'easeInOut' }),
+          },
+        };
+      }),
+    }));
+    showToast('Added crop keyframe (X, Y, W, H)');
+  }, [commitChange, selectedClipId, showToast]);
+
+  const handleTrimClip = useCallback(
+    (clipId: string, edge: 'left' | 'right', deltaSeconds: number) => {
+      setProject((prev) => ({
+        ...prev,
+        clips: prev.clips.map((c) => {
+          if (c.id !== clipId) return c;
+          const minDur = 0.25;
+          if (edge === 'left') {
+            const maxDelta = c.duration - minDur;
+            const minDelta = -Math.min(c.startTime, c.sourceStart / Math.max(0.25, c.speed));
+            const applied = clamp(deltaSeconds, minDelta, maxDelta);
+            return {
+              ...c,
+              startTime: Math.max(0, c.startTime + applied),
+              duration: Math.max(minDur, c.duration - applied),
+              sourceStart:
+                c.kind === 'text' || c.kind === 'color' || c.kind === 'image'
+                  ? 0
+                  : Math.max(0, c.sourceStart + applied * c.speed),
+            };
+          } else {
+            let nextDur = Math.max(minDur, c.duration + deltaSeconds);
+            if (c.kind === 'video' || c.kind === 'audio') {
+              const maxDur = (c.sourceDuration - c.sourceStart) / Math.max(0.25, c.speed);
+              if (maxDur >= minDur && !c.freezeFrame) nextDur = Math.min(nextDur, maxDur);
+            }
+            return { ...c, duration: nextDur };
+          }
+        }),
+      }));
+      setUnsaved(true);
+    },
+    []
+  );
+
+  const handleSaveProject = useCallback(() => {
+    saveProjectToFile(projectRef.current);
+    setUnsaved(false);
+    showToast('Saved .cineproj file');
+  }, [showToast]);
+
+  const handleOpenProjectFile = useCallback(
+    async (file: File) => {
+      try {
+        const raw = await file.text();
+        const loaded = parseProjectJson(raw);
+        disposeMediaElementCache(mediaCacheRef.current);
+        setProject(loaded);
+        setHistoryPast([]);
+        setHistoryFuture([]);
+        setSelectedClipId(null);
+        setCurrentTime(0);
+        setUnsaved(false);
+        rehydrateCachedProxies(loaded.media);
+        if (loaded.media.some((m) => m.missing)) {
+          setRelinkOpen(true);
+        }
+        showToast(`Opened "${loaded.name}"`);
+      } catch (err) {
+        setImportError(err instanceof Error ? err.message : 'Could not open project file.');
+      }
+    },
+    [rehydrateCachedProxies, showToast]
+  );
+
+  const handleRelinkFiles = useCallback(
+    async (files: FileList) => {
+      const fileMap = new Map<string, File>();
+      Array.from(files).forEach((f) => fileMap.set(f.name.toLowerCase(), f));
+
+      const nextMedia = [...projectRef.current.media];
+      let linked = 0;
+
+      for (let i = 0; i < nextMedia.length; i++) {
+        const asset = nextMedia[i];
+        if (!asset.missing) continue;
+        const match =
+          fileMap.get((asset.fileNameHint || asset.name).toLowerCase()) ||
+          fileMap.get(asset.name.toLowerCase());
+        if (!match) continue;
+        try {
+          const fresh = await importMediaFile(
+            match,
+            asset.folderId,
+            projectRef.current.settings.waveformSamples
+          );
+          nextMedia[i] = {
+            ...asset,
+            objectUrl: fresh.objectUrl,
+            thumbnailUrl: fresh.thumbnailUrl,
+            waveform: fresh.waveform,
+            missing: false,
+          };
+          linked++;
+        } catch {
+          // leave as missing
+        }
+      }
+
+      if (linked > 0) {
+        setProject((prev) => ({ ...prev, media: nextMedia }));
+        rehydrateCachedProxies(nextMedia);
+        showToast(`Relinked ${linked} file${linked > 1 ? 's' : ''}`);
+      }
+    },
+    [rehydrateCachedProxies, showToast]
+  );
+
+  const handleNewProject = useCallback(() => {
+    setIsPlaying(false);
+    proxyAbortMapRef.current.forEach((ctrl) => ctrl.abort());
+    proxyAbortMapRef.current.clear();
+    proxyQueueRef.current = [];
+    disposeMediaElementCache(mediaCacheRef.current);
+    projectRef.current.media.forEach((m) => {
+      if (m.objectUrl) URL.revokeObjectURL(m.objectUrl);
+      if (m.proxy?.objectUrl) URL.revokeObjectURL(m.proxy.objectUrl);
+    });
+    setProxyPromptAssetIds([]);
+    setProject(createDefaultProject());
+    setHistoryPast([]);
+    setHistoryFuture([]);
+    setSelectedClipId(null);
+    setCurrentTime(0);
+    setUnsaved(false);
+    clearAutosave();
+    showToast('Started a new project');
+  }, [showToast]);
+
+  // Global keyboard shortcuts
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const isEditing =
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable);
+      if (isEditing) return;
+
+      if (e.code === 'Space') {
+        e.preventDefault();
+        handleTogglePlay();
+      } else if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        handleStepFrame(-1);
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        handleStepFrame(1);
+      } else if (e.key === 'Home') {
+        e.preventDefault();
+        handleSeek(0);
+      } else if (e.key === 'End') {
+        e.preventDefault();
+        handleSeek(getProjectDuration(projectRef.current));
+      } else if ((e.key === 's' || e.key === 'S') && !e.ctrlKey && !e.metaKey) {
+        e.preventDefault();
+        handleSplitAtPlayhead();
+      } else if (e.key === 'Delete' || e.key === 'Backspace') {
+        if (selectedClipId) {
+          e.preventDefault();
+          handleDeleteSelected();
+        }
+      } else if ((e.key === 'm' || e.key === 'M') && !e.ctrlKey && !e.metaKey) {
+        e.preventDefault();
+        commitChange((prev) => ({
+          ...prev,
+          markers: [
+            ...prev.markers,
+            {
+              id: uid('mk'),
+              time: playTimeRef.current,
+              label: `Marker ${prev.markers.length + 1}`,
+              color: '#f59e0b',
+            },
+          ],
+        }));
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
+        e.preventDefault();
+        if (e.shiftKey) handleRedo();
+        else handleUndo();
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') {
+        e.preventDefault();
+        handleRedo();
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+        e.preventDefault();
+        handleSaveProject();
+      } else if ((e.key === 'c' || e.key === 'C') && !e.ctrlKey && !e.metaKey) {
+        e.preventDefault();
+        handleToggleCropMode();
+      } else if ((e.key === 'k' || e.key === 'K') && !e.ctrlKey && !e.metaKey) {
+        e.preventDefault();
+        handleToggleKeyframeDrawer();
+      } else if (e.key === 'Escape' && cropMode) {
+        e.preventDefault();
+        handleCancelCrop();
+      } else if (e.key === 'Enter' && cropMode) {
+        e.preventDefault();
+        handleApplyCrop();
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'd') {
+        e.preventDefault();
+        handleDuplicateSelected();
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'c') {
+        handleCopySelected();
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v') {
+        if (clipboardClipRef.current) {
+          e.preventDefault();
+          handlePasteClip();
+        }
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    commitChange,
+    cropMode,
+    handleApplyCrop,
+    handleCancelCrop,
+    handleCopySelected,
+    handleDeleteSelected,
+    handleDuplicateSelected,
+    handlePasteClip,
+    handleRedo,
+    handleSaveProject,
+    handleSeek,
+    handleSplitAtPlayhead,
+    handleStepFrame,
+    handleToggleCropMode,
+    handleToggleKeyframeDrawer,
+    handleTogglePlay,
+    handleUndo,
+    selectedClipId,
+  ]);
+
+  // Resizable panel pointer helpers
+  const startResize = (
+    e: React.MouseEvent,
+    axis: 'media' | 'inspector' | 'timeline'
+  ) => {
+    e.preventDefault();
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const initMedia = mediaWidth;
+    const initInspector = inspectorWidth;
+    const initTimeline = timelineHeight;
+
+    const onMove = (ev: MouseEvent) => {
+      if (axis === 'media') {
+        setMediaWidth(clamp(initMedia + (ev.clientX - startX), 230, 460));
+      } else if (axis === 'inspector') {
+        setInspectorWidth(clamp(initInspector - (ev.clientX - startX), 240, 440));
+      } else {
+        setTimelineHeight(clamp(initTimeline - (ev.clientY - startY), 180, 460));
+      }
+    };
+    const onUp = () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  };
+
+  return (
+    <div
+      className="h-screen w-screen overflow-hidden flex flex-col bg-[#0e0d16] text-[#f1effa]"
+      onDragOver={(e) => {
+        if (e.dataTransfer.types.includes('Files')) e.preventDefault();
+      }}
+      onDrop={(e) => {
+        if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+          e.preventDefault();
+          handleImportFiles(e.dataTransfer.files);
+        }
+      }}
+    >
+      {/* Hidden inputs for opening projects & quick import */}
+      <input
+        ref={projectFileInputRef}
+        type="file"
+        accept=".cineproj,.json,application/json"
+        className="hidden"
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          if (file) {
+            handleOpenProjectFile(file);
+            e.target.value = '';
+          }
+        }}
+      />
+      <input
+        ref={globalImportInputRef}
+        type="file"
+        multiple
+        accept="video/*,image/*,audio/*,.mp4,.webm,.mov,.mkv,.mp3,.wav,.ogg,.m4a,.png,.jpg,.jpeg,.webp"
+        className="hidden"
+        onChange={(e) => {
+          if (e.target.files && e.target.files.length > 0) {
+            handleImportFiles(e.target.files);
+            e.target.value = '';
+          }
+        }}
+      />
+
+      {/* Top Navigation */}
+      <TopBar
+        projectName={project.name}
+        onRenameProject={(name) => commitChange((prev) => ({ ...prev, name }))}
+        canUndo={historyPast.length > 0}
+        canRedo={historyFuture.length > 0}
+        onUndo={handleUndo}
+        onRedo={handleRedo}
+        onNewProject={handleNewProject}
+        onOpenProject={() => projectFileInputRef.current?.click()}
+        onSaveProject={handleSaveProject}
+        onOpenExport={() => {
+          setIsPlaying(false);
+          setExportOpen(true);
+        }}
+        onOpenSettings={() => {
+          setSettingsInitialTab('general');
+          setSettingsOpen(true);
+        }}
+        onOpenDesktopKit={() => setDesktopKitOpen(true)}
+        onOpenProxyManager={() => setProxyManagerOpen(true)}
+        proxyGeneratingPct={proxyGeneratingPct}
+        performanceMode={project.settings.performanceMode ?? 'auto'}
+        onChangePerformanceMode={(mode: PerformanceMode) => {
+          const budget = performanceManager.setMode(mode);
+          commitChange(
+            (prev) => ({
+              ...prev,
+              settings: {
+                ...prev.settings,
+                performanceMode: mode,
+                maxThumbCache: budget.maxThumbCache,
+                previewResolution:
+                  mode === 'auto' ? prev.settings.previewResolution : budget.defaultPreviewRes,
+              },
+            }),
+            false
+          );
+          showToast(
+            mode === 'auto'
+              ? `Performance Mode: Auto (${budget.label})`
+              : `Performance Mode: ${budget.label}`
+          );
+        }}
+        unsaved={unsaved}
+      />
+
+      {/* Non-blocking High-Res Proxy Prompt Banner */}
+      {proxyPromptAssetIds.length > 0 && (
+        <div className="shrink-0 px-4 py-2 bg-[#1b1730] border-b border-[#362d59] flex items-center justify-between gap-3 flex-wrap text-[12px]">
+          <span className="text-[#e6dfff]">
+            High-resolution footage imported ({proxyPromptAssetIds.length} clip{proxyPromptAssetIds.length > 1 ? 's' : ''}). Generate{' '}
+            <strong>{project.settings.proxy.resolution}p proxies</strong> for smoother editing on low-RAM hardware?
+          </span>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              onClick={() => {
+                const ids = [...proxyPromptAssetIds];
+                setProxyPromptAssetIds([]);
+                ids.forEach((id) => enqueueProxyGeneration(id));
+                showToast(`Queued ${ids.length} prox${ids.length > 1 ? 'ies' : 'y'}`);
+              }}
+              className="px-2.5 py-1 rounded bg-[#7c3aed] hover:bg-[#8b5cf6] text-white font-semibold"
+            >
+              Generate Proxy
+            </button>
+            <button
+              onClick={() => {
+                const ids = [...proxyPromptAssetIds];
+                setProxyPromptAssetIds([]);
+                commitChange(
+                  (prev) => ({
+                    ...prev,
+                    settings: {
+                      ...prev.settings,
+                      proxy: { ...prev.settings.proxy, autoGenerate: true },
+                    },
+                  }),
+                  false
+                );
+                ids.forEach((id) => enqueueProxyGeneration(id));
+                showToast('Auto-proxy enabled for future imports');
+              }}
+              className="px-2.5 py-1 rounded bg-[#272142] hover:bg-[#352d59] text-[#ddd6fe] font-medium"
+            >
+              Always Auto-Generate
+            </button>
+            <button
+              onClick={() => setProxyPromptAssetIds([])}
+              className="px-2.5 py-1 rounded bg-[#1d1b2d] hover:bg-[#2a2640] text-[#b4adc9] hover:text-white"
+            >
+              Skip
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Crash Recovery Banner (only shown if autosave exists) */}
+      {recoveryCandidate && (
+        <div className="shrink-0 px-4 py-2 bg-[#172130] border-b border-[#283b57] flex items-center justify-between gap-3 text-[12px]">
+          <span className="text-[#d6e7ff]">
+            Unsaved session found: <strong>{recoveryCandidate.name}</strong> ({recoveryCandidate.clips.length} clips). Restore it?
+          </span>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              onClick={() => {
+                setProject(recoveryCandidate);
+                rehydrateCachedProxies(recoveryCandidate.media);
+                setRecoveryCandidate(null);
+                if (recoveryCandidate.media.some((m) => m.missing)) {
+                  setRelinkOpen(true);
+                }
+              }}
+              className="px-2.5 py-1 rounded bg-[#0ea5e9] text-[#071018] font-semibold"
+            >
+              Restore
+            </button>
+            <button
+              onClick={() => {
+                clearAutosave();
+                setRecoveryCandidate(null);
+              }}
+              className="px-2.5 py-1 rounded bg-[#232b38] text-[#cbd2df] hover:text-white"
+            >
+              Discard
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Main Workspace: Keyframe Studio | Full-Focus Live Crop Studio | Main Editor */}
+      {keyframeDrawerOpen && selectedClip ? (
+        <KeyframeDrawer
+          clip={selectedClip}
+          currentTime={currentTime}
+          thumbnailUrl={
+            selectedClip.mediaId
+              ? project.media.find((m) => m.id === selectedClip.mediaId)?.thumbnailUrl
+              : undefined
+          }
+          isPlaying={isPlaying}
+          onTogglePlay={handleTogglePlay}
+          onStepFrame={handleStepFrame}
+          onSeek={handleSeek}
+          onUpdateClip={handleUpdateClip}
+          onBeginHistoryBatch={beginHistoryBatch}
+          onApplyPreset={handleApplyAnimationPreset}
+          onClose={() => setKeyframeDrawerOpen(false)}
+        />
+      ) : (
+        <>
+          {/* Upper Studio Workspace (or Full-Focus Live Crop Studio) */}
+          <div className="flex-1 flex min-h-0 overflow-hidden">
+            {!(cropMode && selectedClip && selectedClip.kind !== 'audio' && selectedClip.kind !== 'text') && (
+              <>
+                <MediaPanel
+                  media={project.media}
+                  folders={project.folders}
+                  activeFolderId={activeFolderId}
+                  onSelectFolder={setActiveFolderId}
+                  onCreateFolder={(name) =>
+                    commitChange((prev) => ({
+                      ...prev,
+                      folders: [...prev.folders, { id: uid('fld'), name }],
+                    }))
+                  }
+                  onDeleteFolder={(folderId) => {
+                    if (activeFolderId === folderId) setActiveFolderId(null);
+                    commitChange((prev) => ({
+                      ...prev,
+                      folders: prev.folders.filter((f) => f.id !== folderId),
+                      media: prev.media.map((m) => (m.folderId === folderId ? { ...m, folderId: null } : m)),
+                    }));
+                  }}
+                  onMoveMediaToFolder={(mediaId, folderId) =>
+                    commitChange((prev) => ({
+                      ...prev,
+                      media: prev.media.map((m) => (m.id === mediaId ? { ...m, folderId } : m)),
+                    }))
+                  }
+                  onImportFiles={handleImportFiles}
+                  onImportSrt={handleImportSrt}
+                  onDeleteMedia={(mediaId) => {
+                    handleCancelProxy(mediaId);
+                    const target = projectRef.current.media.find((m) => m.id === mediaId);
+                    if (target?.proxy?.cacheKey) {
+                      deleteProxyBlob(target.proxy.cacheKey).catch(() => undefined);
+                    }
+                    if (target?.proxy?.objectUrl) URL.revokeObjectURL(target.proxy.objectUrl);
+                    if (target?.objectUrl) URL.revokeObjectURL(target.objectUrl);
+                    setProxyPromptAssetIds((prev) => prev.filter((id) => id !== mediaId));
+                    commitChange((prev) => ({
+                      ...prev,
+                      media: prev.media.filter((m) => m.id !== mediaId),
+                      clips: prev.clips.filter((c) => c.mediaId !== mediaId),
+                    }));
+                  }}
+                  onAddMediaToTimeline={(asset) => addAssetToTrack(asset)}
+                  onGenerateProxy={(mediaId) => enqueueProxyGeneration(mediaId)}
+                  onAddColorMatte={handleAddColorMatte}
+                  onAddTextClip={handleAddTextClip}
+                  onAddTitleCard={handleAddTitleCard}
+                  onAddGradientMatte={handleAddGradientMatte}
+                  onApplyFontToSelected={(family) => {
+                    if (!selectedClipId) return;
+                    commitChange((prev) => ({
+                      ...prev,
+                      clips: prev.clips.map((c) =>
+                        c.id === selectedClipId && c.textStyle
+                          ? { ...c, textStyle: { ...c.textStyle, fontFamily: family } }
+                          : c
+                      ),
+                    }));
+                    showToast(`Applied font "${family}"`);
+                  }}
+                  onReplaceMissingFont={(from, to) => {
+                    commitChange((prev) => replaceFontInProject(prev, from, to));
+                    showToast(`Replaced "${from}" with "${to}"`);
+                  }}
+                  onSelectAndSeekClip={(id, time) => {
+                    setSelectedClipId(id);
+                    handleSeek(time);
+                  }}
+                  onUpdateClipText={(id, text) => {
+                    commitChange(
+                      (prev) => ({
+                        ...prev,
+                        clips: prev.clips.map((c) =>
+                          c.id === id && c.textStyle
+                            ? { ...c, name: text.slice(0, 24), textStyle: { ...c.textStyle, text } }
+                            : c
+                        ),
+                      }),
+                      false
+                    );
+                  }}
+                  onDeleteClip={(id) => {
+                    commitChange((prev) => ({
+                      ...prev,
+                      clips: prev.clips.filter((c) => c.id !== id),
+                    }));
+                    if (selectedClipId === id) setSelectedClipId(null);
+                  }}
+                  onShiftAllSubtitles={(delta) => {
+                    commitChange((prev) => ({
+                      ...prev,
+                      clips: prev.clips.map((c) =>
+                        c.kind === 'text' && (c.textStyle?.isSubtitle || c.textStyle?.role === 'subtitle')
+                          ? { ...c, startTime: Math.max(0, Number((c.startTime + delta).toFixed(3))) }
+                          : c
+                      ),
+                    }));
+                    showToast(`Shifted subtitles by ${delta > 0 ? '+' : ''}${delta}s`);
+                  }}
+                  onApplyStyleToAllSubtitles={(patch) => {
+                    commitChange((prev) => ({
+                      ...prev,
+                      clips: prev.clips.map((c) =>
+                        c.kind === 'text' &&
+                        c.textStyle &&
+                        (c.textStyle.isSubtitle || c.textStyle.role === 'subtitle')
+                          ? { ...c, textStyle: { ...c.textStyle, ...patch } }
+                          : c
+                      ),
+                    }));
+                  }}
+                  onToast={showToast}
+                  project={project}
+                  currentTime={currentTime}
+                  selectedTextClip={selectedClip?.kind === 'text' ? selectedClip : null}
+                  onApplyTransition={(target, type: TransitionType, duration) => {
+                    if (!selectedClipId) return;
+                    commitChange((prev) => ({
+                      ...prev,
+                      clips: prev.clips.map((c) => {
+                        if (c.id !== selectedClipId) return c;
+                        return target === 'in'
+                          ? { ...c, transitionIn: { type, duration } }
+                          : { ...c, transitionOut: { type, duration } };
+                      }),
+                    }));
+                    showToast(`Applied ${target === 'in' ? 'opening' : 'closing'} transition`);
+                  }}
+                  onApplyEffectPreset={(patch: Partial<ClipEffects>) => {
+                    if (!selectedClipId) return;
+                    commitChange((prev) => ({
+                      ...prev,
+                      clips: prev.clips.map((c) =>
+                        c.id === selectedClipId ? { ...c, effects: { ...c.effects, ...patch } } : c
+                      ),
+                    }));
+                    showToast('Applied color preset');
+                  }}
+                  hasSelectedClip={Boolean(selectedClip)}
+                  selectedClipIsVisual={Boolean(selectedClip && selectedClip.kind !== 'audio')}
+                  importing={importing}
+                  importError={importError}
+                  onDismissError={() => setImportError(null)}
+                  width={mediaWidth}
+                />
+
+                {/* Media / Preview Resizer */}
+                <div
+                  onMouseDown={(e) => startResize(e, 'media')}
+                  className="w-1 shrink-0 cursor-col-resize hover:bg-[#8b5cf6]/60 transition-colors"
+                  title="Drag to resize media library"
+                />
+              </>
+            )}
+
+            <PreviewPanel
+              project={project}
+              currentTime={currentTime}
+              playTimeRef={playTimeRef}
+              effectivePreviewRes={effectivePreviewRes}
+              chromaMaxDim={chromaMaxDim}
+              totalDuration={totalDuration}
+              isPlaying={isPlaying}
+              masterVolume={masterVolume}
+              masterMuted={masterMuted}
+              selectedClip={selectedClip}
+              cropMode={cropMode}
+              onToggleCropMode={handleToggleCropMode}
+              onApplyCrop={handleApplyCrop}
+              onCancelCrop={handleCancelCrop}
+              onResetCrop={handleResetCrop}
+              onChangeCropRect={handleChangeCropRect}
+              onChangeCropAspect={handleChangeCropAspect}
+              onFlipHorizontal={() =>
+                selectedClipId &&
+                handleUpdateClip(selectedClipId, (c) => ({
+                  ...c,
+                  transform: { ...c.transform, flipH: !c.transform.flipH },
+                }))
+              }
+              onFlipVertical={() =>
+                selectedClipId &&
+                handleUpdateClip(selectedClipId, (c) => ({
+                  ...c,
+                  transform: { ...c.transform, flipV: !c.transform.flipV },
+                }))
+              }
+              onRotate90={() =>
+                selectedClipId &&
+                handleUpdateClip(selectedClipId, (c) => ({
+                  ...c,
+                  transform: {
+                    ...c.transform,
+                    rotation: ((c.transform.rotation + 90 + 180) % 360) - 180,
+                  },
+                }))
+              }
+              onStampCropKeyframe={handleStampCropKeyframe}
+              onTogglePlay={handleTogglePlay}
+              onSeek={handleSeek}
+              onStepFrame={handleStepFrame}
+              onChangePreviewRes={(res: PreviewResolution) =>
+                commitChange(
+                  (prev) => ({ ...prev, settings: { ...prev.settings, previewResolution: res } }),
+                  false
+                )
+              }
+              onChangeAspectRatio={(ratio: AspectRatio) =>
+                commitChange(
+                  (prev) => ({ ...prev, settings: { ...prev.settings, aspectRatio: ratio } }),
+                  true
+                )
+              }
+              onChangeMasterVolume={(vol) => {
+                setMasterVolume(vol);
+                if (vol > 0 && masterMuted) setMasterMuted(false);
+              }}
+              onToggleMasterMute={() => setMasterMuted((m) => !m)}
+              onTriggerImport={() => globalImportInputRef.current?.click()}
+              onUpdateGuides={handleUpdateGuides}
+              onMoveTextPosition={handleMoveTextPosition}
+              mediaCache={mediaCacheRef.current}
+            />
+
+            {!(cropMode && selectedClip && selectedClip.kind !== 'audio' && selectedClip.kind !== 'text') && (
+              /* Preview / Inspector Resizer */
+              <div
+                onMouseDown={(e) => startResize(e, 'inspector')}
+                className="w-1 shrink-0 cursor-col-resize hover:bg-[#8b5cf6]/60 transition-colors"
+                title="Drag to resize inspector"
+              />
+            )}
+
+            <InspectorPanel
+              project={project}
+              selectedClip={selectedClip}
+              currentTime={currentTime}
+              width={
+                cropMode && selectedClip && selectedClip.kind !== 'audio' && selectedClip.kind !== 'text'
+                  ? Math.max(inspectorWidth, 300)
+                  : inspectorWidth
+              }
+              cropMode={cropMode}
+              onToggleCropMode={handleToggleCropMode}
+              onApplyCrop={handleApplyCrop}
+              onCancelCrop={handleCancelCrop}
+              onResetCrop={handleResetCrop}
+              onChangeCropAspect={handleChangeCropAspect}
+              onStampCropKeyframe={handleStampCropKeyframe}
+              onOpenKeyframeDrawer={() => setKeyframeDrawerOpen(true)}
+              onUpdateClip={handleUpdateClip}
+              onAddKeyframe={(clipId, prop: KeyframeProperty, value, easing: EasingType) => {
+                commitChange((prev) => ({
+                  ...prev,
+                  clips: prev.clips.map((c) => {
+                    if (c.id !== clipId) return c;
+                    const localTime = clamp(playTimeRef.current - c.startTime, 0, c.duration);
+                    const nextList = upsertKeyframe(c.keyframes[prop], {
+                      id: uid('kf'),
+                      time: localTime,
+                      value,
+                      easing,
+                    });
+                    return {
+                      ...c,
+                      keyframes: { ...c.keyframes, [prop]: nextList },
+                    };
+                  }),
+                }));
+                showToast(`Added ${prop} keyframe`);
+              }}
+              onDeleteKeyframe={(clipId, prop, kfId) => {
+                commitChange((prev) => ({
+                  ...prev,
+                  clips: prev.clips.map((c) => {
+                    if (c.id !== clipId) return c;
+                    return {
+                      ...c,
+                      keyframes: {
+                        ...c.keyframes,
+                        [prop]: (c.keyframes[prop] || []).filter((k) => k.id !== kfId),
+                      },
+                    };
+                  }),
+                }));
+              }}
+              onSeek={handleSeek}
+              onDetachAudio={handleDetachAudio}
+              onToggleFreeze={handleToggleFreeze}
+              onUpdateGuides={handleUpdateGuides}
+              onToast={showToast}
+            />
+          </div>
+
+          {!(cropMode && selectedClip && selectedClip.kind !== 'audio' && selectedClip.kind !== 'text') && (
+            <>
+              {/* Horizontal Timeline Resizer */}
+              <div
+                onMouseDown={(e) => startResize(e, 'timeline')}
+                className="h-1 shrink-0 cursor-row-resize hover:bg-[#8b5cf6]/60 transition-colors"
+                title="Drag to resize timeline"
+              />
+
+              {/* Multi-Track Timeline */}
+      <TimelinePanel
+        project={project}
+        currentTime={currentTime}
+        totalDuration={totalDuration}
+        selectedClipId={selectedClipId}
+        cropMode={cropMode}
+        keyframeDrawerOpen={keyframeDrawerOpen}
+        zoomPxPerSec={zoomPxPerSec}
+        height={timelineHeight}
+        onSelectClip={setSelectedClipId}
+        onSeek={handleSeek}
+        onZoomChange={setZoomPxPerSec}
+        onSplitAtPlayhead={handleSplitAtPlayhead}
+        onDeleteSelected={handleDeleteSelected}
+        onDuplicateSelected={handleDuplicateSelected}
+        onFreezeSelected={() => selectedClipId && handleToggleFreeze(selectedClipId)}
+        onToggleCropMode={handleToggleCropMode}
+        onToggleKeyframeDrawer={handleToggleKeyframeDrawer}
+        onAddMarker={() =>
+          commitChange((prev) => ({
+            ...prev,
+            markers: [
+              ...prev.markers,
+              {
+                id: uid('mk'),
+                time: playTimeRef.current,
+                label: `Marker ${prev.markers.length + 1}`,
+                color: '#f59e0b',
+              },
+            ],
+          }))
+        }
+        onDeleteMarker={(id) =>
+          commitChange((prev) => ({
+            ...prev,
+            markers: prev.markers.filter((m) => m.id !== id),
+          }))
+        }
+        onToggleSnap={() =>
+          commitChange(
+            (prev) => ({
+              ...prev,
+              settings: { ...prev.settings, snapEnabled: !prev.settings.snapEnabled },
+            }),
+            false
+          )
+        }
+        onAddTrack={(kind: TrackKind) => {
+          commitChange((prev) => {
+            const count = prev.tracks.filter((t) => t.kind === kind).length + 1;
+            const name = `${kind.charAt(0).toUpperCase() + kind.slice(1)} ${count}`;
+            const newTrack = {
+              id: uid(`track-${kind}`),
+              name,
+              kind,
+              visible: true,
+              locked: false,
+              muted: false,
+              solo: false,
+            };
+            const tracks =
+              kind === 'audio' ? [...prev.tracks, newTrack] : [newTrack, ...prev.tracks];
+            return { ...prev, tracks };
+          });
+        }}
+        onRemoveTrack={(trackId) => {
+          commitChange((prev) => ({
+            ...prev,
+            tracks: prev.tracks.filter((t) => t.id !== trackId),
+            clips: prev.clips.filter((c) => c.trackId !== trackId),
+          }));
+        }}
+        onToggleTrackFlag={(trackId, flag) => {
+          commitChange(
+            (prev) => ({
+              ...prev,
+              tracks: prev.tracks.map((t) =>
+                t.id === trackId ? { ...t, [flag]: !t[flag] } : t
+              ),
+            }),
+            false
+          );
+        }}
+        onDropMediaOnTrack={(mediaId, trackId, time) => {
+          const asset = projectRef.current.media.find((m) => m.id === mediaId);
+          if (asset) addAssetToTrack(asset, trackId, time);
+        }}
+        onMoveClip={(clipId, newTrackId, newStartTime) => {
+          setProject((prev) => ({
+            ...prev,
+            clips: prev.clips.map((c) =>
+              c.id === clipId ? { ...c, trackId: newTrackId, startTime: newStartTime } : c
+            ),
+          }));
+          setUnsaved(true);
+        }}
+        onTrimClip={handleTrimClip}
+        onBeginHistoryBatch={beginHistoryBatch}
+      />
+            </>
+          )}
+        </>
+      )}
+
+      {/* Modals */}
+      {exportOpen && (
+        <ExportModal
+          project={project}
+          onSaveExportConfig={(exportConfig) =>
+            setProject((prev) => ({
+              ...prev,
+              settings: { ...prev.settings, exportConfig },
+            }))
+          }
+          onSaveCustomPresets={(customResolutionPresets) =>
+            commitChange(
+              (prev) => ({
+                ...prev,
+                settings: { ...prev.settings, customResolutionPresets },
+              }),
+              false
+            )
+          }
+          onClose={() => setExportOpen(false)}
+        />
+      )}
+      {settingsOpen && (
+        <SettingsModal
+          settings={project.settings}
+          initialTab={settingsInitialTab}
+          onUpdate={(patch: Partial<EditorSettings>) =>
+            commitChange((prev) => ({ ...prev, settings: { ...prev.settings, ...patch } }), false)
+          }
+          onClearAutosave={() => {
+            clearAutosave();
+            setRecoveryCandidate(null);
+            showToast('Cleared saved recovery data');
+          }}
+          onClose={() => setSettingsOpen(false)}
+        />
+      )}
+      {proxyManagerOpen && (
+        <ProxyManagerModal
+          media={project.media}
+          settings={project.settings.proxy}
+          queuePaused={proxyQueuePaused}
+          onToggleQueuePaused={() => setProxyQueuePaused((p) => !p)}
+          onChangePlaybackMode={(mode: ProxyPlaybackMode) => {
+            commitChange(
+              (prev) => ({
+                ...prev,
+                settings: {
+                  ...prev.settings,
+                  proxy: { ...prev.settings.proxy, playbackMode: mode },
+                },
+              }),
+              false
+            );
+            showToast(
+              mode === 'auto'
+                ? 'Playback mode: Auto (Proxy / Original)'
+                : mode === 'proxy'
+                  ? 'Playback mode: Proxy'
+                  : 'Playback mode: Original'
+            );
+          }}
+          onGenerateProxy={(mediaId, heightOverride) => enqueueProxyGeneration(mediaId, heightOverride)}
+          onCancelProxy={handleCancelProxy}
+          onDeleteProxy={handleDeleteProxy}
+          onGenerateAllMissing={handleGenerateAllMissingProxies}
+          onClearUnused={handleClearUnusedProxies}
+          onOpenSettings={() => {
+            setProxyManagerOpen(false);
+            setSettingsInitialTab('proxy');
+            setSettingsOpen(true);
+          }}
+          onClose={() => setProxyManagerOpen(false)}
+        />
+      )}
+      {desktopKitOpen && <DesktopKitModal onClose={() => setDesktopKitOpen(false)} />}
+      {relinkOpen && (
+        <RelinkModal
+          media={project.media}
+          onRelinkFiles={handleRelinkFiles}
+          onClose={() => setRelinkOpen(false)}
+        />
+      )}
+
+      {/* Brief non-blocking feedback toast */}
+      {toast && (
+        <div className="fixed bottom-5 right-5 z-50 px-3.5 py-2 rounded-md bg-[#1c2330] border border-[#303c52] text-[12px] font-medium text-[#eef0f4] shadow-xl pointer-events-none">
+          {toast}
+        </div>
+      )}
+    </div>
+  );
+}
