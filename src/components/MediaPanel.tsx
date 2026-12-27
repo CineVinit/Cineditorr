@@ -44,6 +44,7 @@ interface MediaPanelProps {
   onDeleteFolder: (folderId: string) => void;
   onMoveMediaToFolder: (mediaId: string, folderId: string | null) => void;
   onImportFiles: (files: FileList | File[]) => void;
+  onTriggerNativeImport?: () => void;
   onImportSrt: (file: File) => void;
   onDeleteMedia: (mediaId: string) => void;
   onAddMediaToTimeline: (asset: MediaAsset) => void;
@@ -189,6 +190,7 @@ const MediaPanelInner: React.FC<MediaPanelProps> = ({
   onDeleteFolder,
   onMoveMediaToFolder,
   onImportFiles,
+  onTriggerNativeImport,
   onImportSrt,
   onDeleteMedia,
   onAddMediaToTimeline,
@@ -472,7 +474,11 @@ const MediaPanelInner: React.FC<MediaPanelProps> = ({
           <>
             <div className="flex items-center gap-1.5">
               <button
-                onClick={() => (tab === 'audio' ? audioInputRef : fileInputRef).current?.click()}
+                onClick={() =>
+                  onTriggerNativeImport
+                    ? onTriggerNativeImport()
+                    : (tab === 'audio' ? audioInputRef : fileInputRef).current?.click()
+                }
                 disabled={importing}
                 className="shrink-0 flex items-center gap-1 py-1.5 px-2.5 rounded-md bg-[#232037] hover:bg-[#2f2b49] border border-[#353054] disabled:opacity-50 text-[#f2f0fa] text-[11px] font-medium transition-colors whitespace-nowrap"
               >
@@ -589,7 +595,10 @@ const MediaPanelInner: React.FC<MediaPanelProps> = ({
               tab === 'audio'
                 ? 'MP3 · WAV · OGG · M4A'
                 : 'MP4 · WebM · MOV · PNG · JPG · MP3',
-              () => (tab === 'audio' ? audioInputRef : fileInputRef).current?.click()
+              () =>
+                onTriggerNativeImport
+                  ? onTriggerNativeImport()
+                  : (tab === 'audio' ? audioInputRef : fileInputRef).current?.click()
             )}
 
             {infoAsset && (
@@ -665,7 +674,9 @@ const MediaPanelInner: React.FC<MediaPanelProps> = ({
             onDeleteClip={(id) => onDeleteClip?.(id)}
             onShiftAllSubtitles={(delta) => onShiftAllSubtitles?.(delta)}
             onApplyStyleToAllSubtitles={(patch) => onApplyStyleToAllSubtitles?.(patch)}
-            onTriggerBackgroundImageImport={() => fileInputRef.current?.click()}
+            onTriggerBackgroundImageImport={() =>
+              onTriggerNativeImport ? onTriggerNativeImport() : fileInputRef.current?.click()
+            }
             onToast={(msg) => onToast?.(msg)}
           />
         )}

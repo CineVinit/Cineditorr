@@ -35,6 +35,7 @@ import {
   ExportProgress,
   getProjectDuration,
   inspectVideoBlobMetadata,
+  saveExportBlobDesktop,
 } from '../engine/exportEngine';
 import { createMediaElementCache, disposeMediaElementCache, renderFrame } from '../engine/renderer';
 import { detectDeviceMemoryGB } from '../engine/performanceManager';
@@ -48,7 +49,6 @@ import {
   uid,
   validateExportDimensions,
 } from '../utils/format';
-import { triggerDownload } from '../utils/zip';
 
 const LAST_EXPORT_KEY = 'cineeditor_last_export_config_v1';
 const CUSTOM_PRESETS_KEY = 'cineeditor_custom_export_presets_v1';
@@ -289,6 +289,8 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   const [outputInfo, setOutputInfo] = useState<{
     size: number;
     filename: string;
+    savedNative?: boolean;
+    savedPath?: string;
     requestedW: number;
     requestedH: number;
     verifiedW: number | null;
@@ -558,10 +560,16 @@ export const ExportModal: React.FC<ExportModalProps> = ({
         ? `${result.requestedWidth}x${result.requestedHeight}`
         : `${settings.resolution}p`;
       const filename = `${slug || 'video'}-${resLabel}.${result.extension}`;
-      triggerDownload(result.blob, filename);
+      const saved = await saveExportBlobDesktop(result.blob, filename, result.extension);
+      if (!saved) {
+        setStatus('idle');
+        return;
+      }
       setOutputInfo({
         size: result.blob.size,
-        filename,
+        filename: saved.filename,
+        savedNative: saved.native,
+        savedPath: saved.native ? saved.path : undefined,
         requestedW: result.requestedWidth,
         requestedH: result.requestedHeight,
         verifiedW: null,
@@ -1223,9 +1231,15 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                   <div className="flex items-center gap-2">
                     <CheckCircle2 className="w-4 h-4 shrink-0 text-[#34d399]" />
                     <span>
-                      Downloaded <strong>{outputInfo.filename}</strong> ({formatFileSize(outputInfo.size)}).
+                      {outputInfo.savedNative ? 'Saved ' : 'Downloaded '}
+                      <strong>{outputInfo.filename}</strong> ({formatFileSize(outputInfo.size)}).
                     </span>
                   </div>
+                  {outputInfo.savedPath && (
+                    <div className="pl-6 text-[10px] font-mono text-[#6ee7b7] truncate" title={outputInfo.savedPath}>
+                      {outputInfo.savedPath}
+                    </div>
+                  )}
                   {outputInfo.verifiedW !== null && outputInfo.verifiedH !== null && (
                     <div className="pl-6 text-[11px] font-mono tabular-nums text-[#6ee7b7]">
                       {outputInfo.verifiedW === outputInfo.requestedW &&

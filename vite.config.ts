@@ -6,6 +6,8 @@ import {defineConfig} from 'vite';
 
 export default defineConfig(() => {
   return {
+    clearScreen: false,
+    envPrefix: ['VITE_', 'TAURI_ENV_'],
     plugins: [
       react(),
       tailwindcss(),

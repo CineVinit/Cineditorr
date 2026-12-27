@@ -1,6 +1,7 @@
 export type MediaKind = 'video' | 'image' | 'audio' | 'color';
 export type TrackKind = 'video' | 'overlay' | 'text' | 'audio';
 export type AspectRatio = '16:9' | '9:16' | '1:1' | '4:3';
+export type PreviewToolMode = 'select' | 'hand' | 'text' | 'crop' | 'transform';
 export type PreviewResolution = 144 | 240 | 360 | 480 | 720;
 export type PerformanceMode = 'auto' | 'ultra_low' | 'low' | 'balanced';
 export type ExportResolution = 144 | 240 | 360 | 480 | 720 | 1080 | 1440 | 2160 | 'custom';
@@ -76,7 +77,30 @@ export type KeyframeProperty =
   | 'textBlur'
   | 'colorMix'
   | 'maskProgress'
-  | 'backgroundOpacity';
+  | 'backgroundOpacity'
+  // Corners & Border
+  | 'cornerRadius'
+  | 'cornerRadiusTL'
+  | 'cornerRadiusTR'
+  | 'cornerRadiusBR'
+  | 'cornerRadiusBL'
+  | 'borderWidth'
+  | 'borderOpacity'
+  | 'borderColorMix';
+
+export type BorderStyle = 'solid' | 'dashed' | 'dotted';
+export type BorderPosition = 'inside' | 'center' | 'outside';
+
+export interface ClipBorder {
+  enabled: boolean;
+  color: string;
+  colorAnimTarget?: string;
+  colorMix?: number; // 0 to 100
+  width: number; // px relative to 720p base height (0..40)
+  opacity: number; // 0 to 1
+  style: BorderStyle;
+  position: BorderPosition;
+}
 
 export type TransitionType =
   | 'none'
@@ -157,6 +181,15 @@ export interface ClipTransform {
   cropBottom: number; // 0 to 45 (%)
   cropLeft: number; // 0 to 45 (%)
   cropRight: number; // 0 to 45 (%)
+  // Corner rounding & curved border
+  cornerRadius?: number; // 0 to 50 (%)
+  cornerRadiusTL?: number; // 0 to 50 (%)
+  cornerRadiusTR?: number; // 0 to 50 (%)
+  cornerRadiusBR?: number; // 0 to 50 (%)
+  cornerRadiusBL?: number; // 0 to 50 (%)
+  cornersLinked?: boolean; // default true
+  cornerBypass?: boolean; // Before/After preview compare toggle
+  border?: ClipBorder;
 }
 
 export interface ClipEffects {
@@ -286,7 +319,15 @@ export interface MediaAsset {
   color?: string; // used for color matte assets
   missing?: boolean; // true when loaded from JSON before user relinks the local file
   objectUrl?: string; // runtime-only, stripped when saving JSON
+  sourcePath?: string; // local desktop filesystem path (retained across .cineproj saves)
   fileNameHint?: string; // original file name for relinking
+  capturedFrom?: {
+    mediaId?: string;
+    mediaName: string;
+    timestamp: number;
+    originalWidth: number;
+    originalHeight: number;
+  };
   proxy?: ProxyMetadata;
 }
 
@@ -438,6 +479,27 @@ export function defaultTransform(): ClipTransform {
     cropBottom: 0,
     cropLeft: 0,
     cropRight: 0,
+    cornerRadius: 0,
+    cornerRadiusTL: 0,
+    cornerRadiusTR: 0,
+    cornerRadiusBR: 0,
+    cornerRadiusBL: 0,
+    cornersLinked: true,
+    cornerBypass: false,
+    border: defaultBorder(),
+  };
+}
+
+export function defaultBorder(): ClipBorder {
+  return {
+    enabled: false,
+    color: '#a855f7',
+    colorAnimTarget: '#ec4899',
+    colorMix: 0,
+    width: 4,
+    opacity: 1,
+    style: 'solid',
+    position: 'inside',
   };
 }
 

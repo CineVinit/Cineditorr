@@ -16,6 +16,13 @@ import {
 } from './renderer';
 import { evaluateProperty } from './keyframes';
 import { detectDeviceMemoryGB, performanceManager } from './performanceManager';
+import {
+  basenameFromPath,
+  isTauriDesktop,
+  pickExportSaveNative,
+  saveExportBlobStreaming,
+} from '../desktop/tauriBridge';
+import { triggerDownload } from '../utils/zip';
 
 export interface ExportCapabilities {
   supportsMp4: boolean;
@@ -412,4 +419,28 @@ export async function exportTimelineToBlob(
 
     rafId = requestAnimationFrame(tick);
   });
+}
+
+/**
+ * Saves an exported video Blob via native Windows Save dialog + 2 MB chunked
+ * streaming IPC write when running inside Tauri, or triggers a standard browser
+ * download when running in the web preview.
+ */
+export async function saveExportBlobDesktop(
+  blob: Blob,
+  defaultFilename: string,
+  extension: string
+): Promise<{ path: string; filename: string; native: boolean } | null> {
+  if (!isTauriDesktop()) {
+    triggerDownload(blob, defaultFilename);
+    return { path: defaultFilename, filename: defaultFilename, native: false };
+  }
+  const targetPath = await pickExportSaveNative(defaultFilename, extension);
+  if (!targetPath) return null;
+  const savedPath = await saveExportBlobStreaming(blob, targetPath);
+  return {
+    path: savedPath,
+    filename: basenameFromPath(savedPath),
+    native: true,
+  };
 }

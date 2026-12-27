@@ -1,5 +1,12 @@
 import { MediaAsset, MediaKind } from '../types/editor';
 import { uid } from '../utils/format';
+import {
+  allowMediaFiles,
+  basenameFromPath,
+  filePathToAssetUrl,
+  getFileSize,
+  probeMediaFfprobe,
+} from '../desktop/tauriBridge';
 
 export function detectMediaKind(file: File): MediaKind | null {
   const mime = file.type.toLowerCase();
@@ -285,6 +292,131 @@ export function createColorMatteAsset(color: string, name: string, folderId: str
     hasAudio: false,
     folderId,
     color,
+    missing: false,
+  };
+}
+
+function detectMediaKindFromName(name: string): MediaKind | null {
+  const lower = name.toLowerCase();
+  if (/\.(mp4|webm|mov|mkv|ogv|avi|m4v)$/.test(lower)) return 'video';
+  if (/\.(png|jpe?g|webp|gif|bmp|svg)$/.test(lower)) return 'image';
+  if (/\.(mp3|wav|ogg|m4a|aac|flac|opus)$/.test(lower)) return 'audio';
+  return null;
+}
+
+function guessMimeType(name: string, kind: MediaKind): string {
+  const ext = name.split('.').pop()?.toLowerCase() || '';
+  if (kind === 'video') {
+    if (ext === 'webm') return 'video/webm';
+    if (ext === 'mov') return 'video/quicktime';
+    if (ext === 'mkv') return 'video/x-matroska';
+    if (ext === 'ogv') return 'video/ogg';
+    if (ext === 'avi') return 'video/x-msvideo';
+    return 'video/mp4';
+  }
+  if (kind === 'image') {
+    if (ext === 'jpg' || ext === 'jpeg') return 'image/jpeg';
+    if (ext === 'webp') return 'image/webp';
+    if (ext === 'gif') return 'image/gif';
+    if (ext === 'bmp') return 'image/bmp';
+    if (ext === 'svg') return 'image/svg+xml';
+    return 'image/png';
+  }
+  if (ext === 'wav') return 'audio/wav';
+  if (ext === 'ogg' || ext === 'opus') return 'audio/ogg';
+  if (ext === 'm4a') return 'audio/mp4';
+  if (ext === 'flac') return 'audio/flac';
+  if (ext === 'aac') return 'audio/aac';
+  return 'audio/mpeg';
+}
+
+/**
+ * Imports a local Windows/desktop file straight from disk via Tauri's scoped
+ * asset protocol so 4 GB DDR3 machines stream footage from SSD without
+ * copying entire videos into browser memory.
+ */
+export async function importMediaFromPath(
+  filePath: string,
+  folderId: string | null = null
+): Promise<MediaAsset> {
+  const fileName = basenameFromPath(filePath);
+  const kind = detectMediaKindFromName(fileName);
+  if (!kind) {
+    throw new Error(`Unsupported file type: ${fileName}`);
+  }
+
+  const allowed = await allowMediaFiles([filePath]);
+  const resolvedPath = allowed[0] || filePath;
+  const [objectUrl, fileSize, probed] = await Promise.all([
+    filePathToAssetUrl(resolvedPath),
+    getFileSize(resolvedPath),
+    probeMediaFfprobe(resolvedPath),
+  ]);
+
+  const mimeType = guessMimeType(fileName, kind);
+
+  if (kind === 'video') {
+    const meta = await captureVideoMetadata(objectUrl).catch(() => null);
+    return {
+      id: uid('med'),
+      name: fileName,
+      fileNameHint: fileName,
+      sourcePath: resolvedPath,
+      kind: 'video',
+      fileSize: probed?.fileSize || fileSize,
+      mimeType,
+      duration: probed?.duration && probed.duration > 0 ? probed.duration : meta?.duration ?? 5,
+      width: probed?.width || meta?.width || 1280,
+      height: probed?.height || meta?.height || 720,
+      hasAudio: probed ? probed.hasAudio : meta?.hasAudio ?? true,
+      thumbnailUrl: meta?.thumbnailUrl,
+      waveform: [],
+      folderId,
+      objectUrl,
+      missing: false,
+    };
+  }
+
+  if (kind === 'image') {
+    const meta = await captureImageMetadata(objectUrl);
+    return {
+      id: uid('med'),
+      name: fileName,
+      fileNameHint: fileName,
+      sourcePath: resolvedPath,
+      kind: 'image',
+      fileSize: probed?.fileSize || fileSize,
+      mimeType,
+      duration: 5,
+      width: meta.width,
+      height: meta.height,
+      hasAudio: false,
+      thumbnailUrl: meta.thumbnailUrl,
+      folderId,
+      objectUrl,
+      missing: false,
+    };
+  }
+
+  const audioDuration =
+    probed?.duration && probed.duration > 0
+      ? probed.duration
+      : await captureAudioDuration(objectUrl);
+  return {
+    id: uid('med'),
+    name: fileName,
+    fileNameHint: fileName,
+    sourcePath: resolvedPath,
+    kind: 'audio',
+    fileSize: probed?.fileSize || fileSize,
+    mimeType,
+    duration: audioDuration,
+    width: 0,
+    height: 0,
+    hasAudio: true,
+    waveform: [],
+    folderId,
+    objectUrl,
     missing: false,
   };
 }

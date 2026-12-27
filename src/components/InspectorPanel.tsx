@@ -44,6 +44,7 @@ import { EASING_LABELS } from '../engine/interpolation';
 import { CurveEditor } from './CurveEditor';
 import { PropertyKeyframeBinding, PropertyRow, PropertySliderRow } from './PropertyRow';
 import { TypographyInspector } from './TypographyInspector';
+import { CornersBorderSection } from './CornersBorderSection';
 
 type InspectorTab = 'video' | 'audio' | 'speed' | 'text' | 'keyframes';
 
@@ -72,6 +73,8 @@ interface InspectorPanelProps {
   onToggleFreeze: (clipId: string) => void;
   onUpdateGuides?: (patch: Partial<GuideSettings>) => void;
   onToast?: (msg: string) => void;
+  autoKfEnabled?: boolean;
+  onToggleAutoKf?: () => void;
 }
 
 // Shared aligned property rows live in ./PropertyRow.tsx
@@ -97,13 +100,21 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   onToggleFreeze,
   onUpdateGuides,
   onToast,
+  autoKfEnabled: controlledAutoKf,
+  onToggleAutoKf,
 }) => {
   const [tab, setTab] = useState<InspectorTab>('video');
   const [kfProp, setKfProp] = useState<KeyframeProperty>('positionX');
   const [kfEasing, setKfEasing] = useState<EasingType>('easeInOut');
-  const [autoKfEnabled, setAutoKfEnabled] = useState(true);
+  const [localAutoKfEnabled, setLocalAutoKfEnabled] = useState(true);
+  const autoKfEnabled = controlledAutoKf ?? localAutoKfEnabled;
+  const toggleAutoKf = () => {
+    if (onToggleAutoKf) onToggleAutoKf();
+    else setLocalAutoKfEnabled((v) => !v);
+  };
   const [transformOpen, setTransformOpen] = useState(true);
   const [cropOpen, setCropOpen] = useState(false);
+  const [cornersOpen, setCornersOpen] = useState(false);
   const [effectsOpen, setEffectsOpen] = useState(false);
   const [colorOpen, setColorOpen] = useState(false);
 
@@ -111,7 +122,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
     if (!selectedClip) return;
     if (selectedClip.kind === 'audio' && (tab === 'video' || tab === 'text')) {
       setTab('audio');
-    } else if (selectedClip.kind === 'text' && tab === 'audio') {
+    } else if (selectedClip.kind === 'text' && tab !== 'text' && tab !== 'keyframes') {
       setTab('text');
     } else if (selectedClip.kind !== 'text' && selectedClip.kind !== 'audio' && tab === 'text') {
       setTab('video');
@@ -581,7 +592,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
       <div className="h-[28px] shrink-0 px-3 border-b border-[#221f35] bg-[#12111d] flex items-center justify-between text-[10px]">
         <button
           type="button"
-          onClick={() => setAutoKfEnabled((v) => !v)}
+          onClick={toggleAutoKf}
           title={
             autoKfEnabled
               ? 'Auto-keyframe ON: editing an animated property stamps a keyframe at the playhead'
@@ -894,6 +905,18 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 )}
               </div>
             )}
+
+            {/* Accordion: Corners & Curved Border (images, videos, mattes, and text backgrounds) */}
+            <CornersBorderSection
+              clip={selectedClip}
+              open={cornersOpen}
+              onToggleOpen={() => setCornersOpen((v) => !v)}
+              valOf={valOf}
+              bindKf={bindKf}
+              setAnimatedProp={setAnimatedProp}
+              updateTransform={updateTransform}
+              onUpdateClip={onUpdateClip}
+            />
 
             {/* Accordion: Effects */}
             {!isText && (

@@ -22,6 +22,7 @@ import {
   X,
   Crop,
   Diamond,
+  Camera,
 } from 'lucide-react';
 import {
   MediaAsset,
@@ -38,11 +39,15 @@ interface TimelinePanelProps {
   currentTime: number;
   totalDuration: number;
   selectedClipId: string | null;
+  selectedClipIds?: string[];
+  selectionSource?: 'preview' | 'timeline' | null;
+  selectionRevision?: number;
   cropMode: boolean;
   keyframeDrawerOpen: boolean;
   zoomPxPerSec: number;
   height: number;
   onSelectClip: (clipId: string | null) => void;
+  onSelectClips?: (clipIds: string[], primaryClipId?: string | null) => void;
   onSeek: (time: number) => void;
   onZoomChange: (px: number) => void;
   onSplitAtPlayhead: () => void;
@@ -51,6 +56,7 @@ interface TimelinePanelProps {
   onFreezeSelected: () => void;
   onToggleCropMode: () => void;
   onToggleKeyframeDrawer: () => void;
+  onExtractSelectedFrame?: () => void;
   onAddMarker: () => void;
   onDeleteMarker: (id: string) => void;
   onToggleSnap: () => void;
@@ -168,13 +174,14 @@ interface TimelineClipCardProps {
   asset: MediaAsset | undefined;
   zoomPxPerSec: number;
   selected: boolean;
-  onSelectClip: (clipId: string) => void;
+  isPrimarySelected?: boolean;
+  onSelectClip: (clipId: string, multiToggle?: boolean) => void;
   onStartDrag: (e: React.MouseEvent, clip: TimelineClip) => void;
   onStartTrim: (e: React.MouseEvent, clip: TimelineClip, edge: 'left' | 'right') => void;
 }
 
 const TimelineClipCard: React.FC<TimelineClipCardProps> = React.memo(
-  ({ clip, asset, zoomPxPerSec, selected, onSelectClip, onStartDrag, onStartTrim }) => {
+  ({ clip, asset, zoomPxPerSec, selected, isPrimarySelected, onSelectClip, onStartDrag, onStartTrim }) => {
     const colors = getClipColors(clip.kind);
     const left = clip.startTime * zoomPxPerSec;
     const widthPx = Math.max(14, clip.duration * zoomPxPerSec);
@@ -185,19 +192,24 @@ const TimelineClipCard: React.FC<TimelineClipCardProps> = React.memo(
 
     return (
       <div
+        data-clip-id={clip.id}
         style={{
           transform: `translateX(${left}px)`,
           width: widthPx,
           backgroundColor: colors.bg,
-          borderColor: selected ? '#c4b5fd' : colors.border,
+          borderColor: selected ? (isPrimarySelected ? '#e9d5ff' : '#c4b5fd') : colors.border,
         }}
         onMouseDown={(e) => onStartDrag(e, clip)}
         onClick={(e) => {
           e.stopPropagation();
-          onSelectClip(clip.id);
+          onSelectClip(clip.id, e.ctrlKey || e.metaKey || e.shiftKey);
         }}
         className={`group absolute left-0 top-1 bottom-1 rounded-[6px] border overflow-hidden cursor-grab active:cursor-grabbing ${
-          selected ? 'ring-1 ring-[#a78bfa] z-10' : 'z-0'
+          selected
+            ? isPrimarySelected
+              ? 'ring-2 ring-[#a855f7] shadow-[0_0_12px_rgba(168,85,247,0.4)] z-10'
+              : 'ring-1 ring-[#a78bfa] z-10'
+            : 'z-0'
         }`}
       >
         {/* Crisp filmstrip thumbnail repeat for video/image */}
@@ -288,11 +300,15 @@ const TimelinePanelInner: React.FC<TimelinePanelProps> = ({
   currentTime,
   totalDuration,
   selectedClipId,
+  selectedClipIds,
+  selectionSource,
+  selectionRevision,
   cropMode,
   keyframeDrawerOpen,
   zoomPxPerSec,
   height,
   onSelectClip,
+  onSelectClips,
   onSeek,
   onZoomChange,
   onSplitAtPlayhead,
@@ -301,6 +317,7 @@ const TimelinePanelInner: React.FC<TimelinePanelProps> = ({
   onFreezeSelected,
   onToggleCropMode,
   onToggleKeyframeDrawer,
+  onExtractSelectedFrame,
   onAddMarker,
   onDeleteMarker,
   onToggleSnap,
@@ -335,6 +352,88 @@ const TimelinePanelInner: React.FC<TimelinePanelProps> = ({
       if (scrollRafRef.current !== null) cancelAnimationFrame(scrollRafRef.current);
     };
   }, []);
+
+  const effectiveSelectedIds = useMemo(
+    () =>
+      selectedClipIds && selectedClipIds.length > 0
+        ? selectedClipIds
+        : selectedClipId
+        ? [selectedClipId]
+        : [],
+    [selectedClipId, selectedClipIds]
+  );
+
+  const selectedIdSet = useMemo(() => new Set(effectiveSelectedIds), [effectiveSelectedIds]);
+
+  const selectedTrackIdSet = useMemo(() => {
+    const set = new Set<string>();
+    for (let i = 0; i < project.clips.length; i++) {
+      const c = project.clips[i];
+      if (selectedIdSet.has(c.id)) set.add(c.trackId);
+    }
+    return set;
+  }, [project.clips, selectedIdSet]);
+
+  const handleSelectTimelineClip = useCallback(
+    (clipId: string, multiToggle = false) => {
+      if (multiToggle && onSelectClips) {
+        if (selectedIdSet.has(clipId)) {
+          const next = effectiveSelectedIds.filter((id) => id !== clipId);
+          onSelectClips(next, next[next.length - 1] ?? null);
+        } else {
+          onSelectClips([...effectiveSelectedIds, clipId], clipId);
+        }
+        return;
+      }
+      onSelectClip(clipId);
+    },
+    [effectiveSelectedIds, onSelectClip, onSelectClips, selectedIdSet]
+  );
+
+  // Auto-scroll timeline horizontally & vertically to reveal clips selected from Preview (preserving playhead!)
+  useEffect(() => {
+    if (selectionSource !== 'preview' || !selectedClipId) return;
+    const el = scrollRef.current;
+    if (!el) return;
+    const clip = project.clips.find((c) => c.id === selectedClipId);
+    if (!clip) return;
+
+    const clipLeft = clip.startTime * zoomPxPerSec;
+    const clipRight = clipLeft + Math.max(18, clip.duration * zoomPxPerSec);
+    const viewLeft = el.scrollLeft;
+    const viewRight = viewLeft + el.clientWidth;
+    if (clipLeft < viewLeft + 24 || clipRight > viewRight - 24) {
+      el.scrollTo({
+        left: Math.max(0, clipLeft - el.clientWidth * 0.25),
+        behavior: 'smooth',
+      });
+    }
+
+    // Vertical track scroll (ruler is 28px tall)
+    let topY = 0;
+    let trackH = 46;
+    let found = false;
+    for (let i = 0; i < project.tracks.length; i++) {
+      const t = project.tracks[i];
+      const h = t.kind === 'video' ? 54 : t.kind === 'overlay' ? 46 : 42;
+      if (t.id === clip.trackId) {
+        trackH = h;
+        found = true;
+        break;
+      }
+      topY += h;
+    }
+    if (found) {
+      const laneViewTop = el.scrollTop;
+      const laneViewBottom = laneViewTop + Math.max(40, el.clientHeight - 28);
+      if (topY < laneViewTop || topY + trackH > laneViewBottom) {
+        const nextTop = Math.max(0, topY - (el.clientHeight - 28 - trackH) / 2);
+        el.scrollTo({ top: nextTop, behavior: 'smooth' });
+        if (headerScrollRef.current) headerScrollRef.current.scrollTop = nextTop;
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedClipId, selectionRevision, selectionSource]);
 
   const timelineSeconds = Math.max(30, Math.ceil((totalDuration + 15) / 10) * 10);
   const contentWidth = Math.ceil(timelineSeconds * zoomPxPerSec);
@@ -613,6 +712,17 @@ const TimelinePanelInner: React.FC<TimelinePanelProps> = ({
             <Diamond className="w-3 h-3" />
             <span className="hidden sm:inline">Keyframes</span>
           </button>
+          {onExtractSelectedFrame && (
+            <button
+              onClick={onExtractSelectedFrame}
+              disabled={!selectedClipId}
+              title="Extract frame from selected clip"
+              aria-label="Extract frame from selected clip"
+              className="p-1.5 rounded text-[#c9c3e2] hover:text-[#ddd6fe] hover:bg-[#221f36] disabled:opacity-35 disabled:pointer-events-none transition-colors"
+            >
+              <Camera className="w-3.5 h-3.5" />
+            </button>
+          )}
 
           <div className="w-px h-4 bg-[#2c2842] mx-1.5" />
 
@@ -725,16 +835,22 @@ const TimelinePanelInner: React.FC<TimelinePanelProps> = ({
             {project.tracks.map((track) => {
               const Icon = getTrackIcon(track.kind);
               const sameKindCount = project.tracks.filter((t) => t.kind === track.kind).length;
+              const isTrackActive = selectedTrackIdSet.has(track.id);
               return (
                 <div
                   key={track.id}
                   style={{ height: trackRowHeight(track) }}
-                  className="border-b border-[#1d222c] px-2.5 flex flex-col justify-center gap-1 group"
+                  className={`border-b border-[#1d222c] px-2.5 flex flex-col justify-center gap-1 group relative transition-colors ${
+                    isTrackActive ? 'bg-[#7c3aed]/15' : ''
+                  }`}
                 >
+                  {isTrackActive && (
+                    <div className="absolute left-0 top-0 bottom-0 w-[2px] bg-[#a855f7]" />
+                  )}
                   <div className="flex items-center justify-between gap-1">
                     <div className="flex items-center gap-1.5 min-w-0">
-                      <Icon className="w-3 h-3 text-[#7e889b] shrink-0" />
-                      <span className="text-[11px] font-medium text-[#d4dae5] truncate">
+                      <Icon className={`w-3 h-3 shrink-0 ${isTrackActive ? 'text-[#c084fc]' : 'text-[#7e889b]'}`} />
+                      <span className={`text-[11px] font-medium truncate ${isTrackActive ? 'text-white' : 'text-[#d4dae5]'}`}>
                         {track.name}
                       </span>
                     </div>
@@ -893,7 +1009,11 @@ const TimelinePanelInner: React.FC<TimelinePanelProps> = ({
                     }}
                     onClick={() => onSelectClip(null)}
                     className={`relative border-b border-[#191d26] transition-colors ${
-                      dragHoverTrack === track.id ? 'bg-[#0ea5e9]/10' : ''
+                      dragHoverTrack === track.id
+                        ? 'bg-[#0ea5e9]/10'
+                        : selectedTrackIdSet.has(track.id)
+                        ? 'bg-[#7c3aed]/[0.06]'
+                        : ''
                     } ${track.locked ? 'opacity-65' : ''}`}
                   >
                     {trackClips.map((clip) => {
@@ -906,8 +1026,9 @@ const TimelinePanelInner: React.FC<TimelinePanelProps> = ({
                           clip={clip}
                           asset={clip.mediaId ? mediaMap.get(clip.mediaId) : undefined}
                           zoomPxPerSec={zoomPxPerSec}
-                          selected={clip.id === selectedClipId}
-                          onSelectClip={onSelectClip}
+                          selected={selectedIdSet.has(clip.id)}
+                          isPrimarySelected={clip.id === selectedClipId}
+                          onSelectClip={handleSelectTimelineClip}
                           onStartDrag={startClipDrag}
                           onStartTrim={startClipTrim}
                         />

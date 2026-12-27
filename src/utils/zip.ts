@@ -5,6 +5,11 @@ export interface ZipEntry {
   content: string;
 }
 
+export interface ZipBinaryEntry {
+  path: string;
+  content: Uint8Array;
+}
+
 const CRC32_TABLE = (() => {
   const table = new Uint32Array(256);
   for (let i = 0; i < 256; i++) {
@@ -25,7 +30,7 @@ function crc32(bytes: Uint8Array): number {
   return (crc ^ 0xffffffff) >>> 0;
 }
 
-export function buildZipBlob(entries: ZipEntry[]): Blob {
+export function buildZipBlob(entries: Array<ZipEntry | ZipBinaryEntry>): Blob {
   const encoder = new TextEncoder();
   const fileParts: Uint8Array[] = [];
   const centralParts: Uint8Array[] = [];
@@ -33,7 +38,8 @@ export function buildZipBlob(entries: ZipEntry[]): Blob {
 
   for (const entry of entries) {
     const nameBytes = encoder.encode(entry.path.replace(/^\/+/, ''));
-    const dataBytes = encoder.encode(entry.content);
+    const dataBytes =
+      typeof entry.content === 'string' ? encoder.encode(entry.content) : entry.content;
     const checksum = crc32(dataBytes);
 
     // Local file header (30 bytes + name)

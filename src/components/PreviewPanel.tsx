@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Play,
   Pause,
@@ -12,17 +12,24 @@ import {
   Upload,
   Crop,
   Grid3X3,
+  MousePointer2,
+  Hand,
+  Type,
+  Move,
+  RotateCcw,
+  Camera,
 } from 'lucide-react';
 import {
   AspectRatio,
   CropAspectPreset,
   GuideSettings,
   PreviewResolution,
+  PreviewToolMode,
   ProjectData,
   TimelineClip,
   defaultGuides,
 } from '../types/editor';
-import { formatTimecode, getDimensionsForAspect } from '../utils/format';
+import { clamp, formatTimecode, getDimensionsForAspect } from '../utils/format';
 import {
   computeFittedMediaBox,
   MediaElementCache,
@@ -31,6 +38,10 @@ import {
 import { performanceManager } from '../engine/performanceManager';
 import { CropOverlay, CropRect } from './CropOverlay';
 import { TextGuidesOverlay } from './TextGuidesOverlay';
+import {
+  DirectTransformUpdate,
+  PreviewSelectionOverlay,
+} from './PreviewSelectionOverlay';
 
 interface PreviewPanelProps {
   project: ProjectData;
@@ -43,6 +54,13 @@ interface PreviewPanelProps {
   masterVolume: number;
   masterMuted: boolean;
   selectedClip: TimelineClip | null;
+  selectedClipIds: string[];
+  previewTool: PreviewToolMode;
+  onChangePreviewTool: (tool: PreviewToolMode) => void;
+  onSelectClipsFromPreview: (clipIds: string[], primaryClipId?: string | null) => void;
+  onDirectTransformUpdate: (updates: DirectTransformUpdate[]) => void;
+  onUpdateTextContent: (clipId: string, text: string) => void;
+  onBeginHistoryBatch: () => void;
   cropMode: boolean;
   onToggleCropMode: () => void;
   onApplyCrop: () => void;
@@ -63,7 +81,7 @@ interface PreviewPanelProps {
   onToggleMasterMute: () => void;
   onTriggerImport: () => void;
   onUpdateGuides?: (patch: Partial<GuideSettings>) => void;
-  onMoveTextPosition?: (clipId: string, posX: number, posY: number) => void;
+  onOpenFrameExtractor?: () => void;
   mediaCache: MediaElementCache;
 }
 
@@ -88,6 +106,13 @@ const PreviewPanelInner: React.FC<PreviewPanelProps> = ({
   masterVolume,
   masterMuted,
   selectedClip,
+  selectedClipIds,
+  previewTool,
+  onChangePreviewTool,
+  onSelectClipsFromPreview,
+  onDirectTransformUpdate,
+  onUpdateTextContent,
+  onBeginHistoryBatch,
   cropMode,
   onToggleCropMode,
   onApplyCrop,
@@ -108,10 +133,13 @@ const PreviewPanelInner: React.FC<PreviewPanelProps> = ({
   onToggleMasterMute,
   onTriggerImport,
   onUpdateGuides,
-  onMoveTextPosition,
+  onOpenFrameExtractor,
   mediaCache,
 }) => {
-  const [guidesMenuOpen, setGuidesMenuOpen] = React.useState(false);
+  const [guidesMenuOpen, setGuidesMenuOpen] = useState(false);
+  const [zoom, setZoom] = useState(1);
+  const [pan, setPan] = useState({ x: 0, y: 0 });
+  const panDragRef = useRef<{ startX: number; startY: number; origX: number; origY: number } | null>(null);
   const guides = useMemo<GuideSettings>(
     () => ({ ...defaultGuides(), ...(project.settings.guides || {}) }),
     [project.settings.guides]
@@ -305,13 +333,114 @@ const PreviewPanelInner: React.FC<PreviewPanelProps> = ({
 
   const progressPct = totalDuration > 0.01 ? Math.min(100, (currentTime / totalDuration) * 100) : 0;
 
+  const handleResetView = () => {
+    setZoom(1);
+    setPan({ x: 0, y: 0 });
+  };
+
+  const handleViewportWheel = (e: React.WheelEvent) => {
+    if (previewTool !== 'hand' && !e.ctrlKey && !e.metaKey) return;
+    e.preventDefault();
+    const factor = e.deltaY < 0 ? 1.12 : 0.89;
+    setZoom((z) => clamp(Number((z * factor).toFixed(2)), 0.5, 4));
+  };
+
+  const handleViewportPointerDown = (e: React.PointerEvent) => {
+    if (previewTool !== 'hand' || cropMode) return;
+    e.preventDefault();
+    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+    panDragRef.current = {
+      startX: e.clientX,
+      startY: e.clientY,
+      origX: pan.x,
+      origY: pan.y,
+    };
+  };
+
+  const handleViewportPointerMove = (e: React.PointerEvent) => {
+    const p = panDragRef.current;
+    if (!p) return;
+    setPan({
+      x: p.origX + (e.clientX - p.startX),
+      y: p.origY + (e.clientY - p.startY),
+    });
+  };
+
+  const handleViewportPointerUp = () => {
+    panDragRef.current = null;
+  };
+
+  const isViewTransformed = zoom !== 1 || pan.x !== 0 || pan.y !== 0;
+
   return (
     <section
       ref={containerRef}
       className="flex-1 min-w-0 min-h-0 bg-[#0b0a12] flex flex-col justify-between"
     >
       {/* Monitor Canvas Viewport */}
-      <div className="flex-1 min-h-0 p-4 flex items-center justify-center relative overflow-hidden">
+      <div
+        onWheel={handleViewportWheel}
+        onPointerDown={handleViewportPointerDown}
+        onPointerMove={handleViewportPointerMove}
+        onPointerUp={handleViewportPointerUp}
+        onPointerCancel={handleViewportPointerUp}
+        className={`flex-1 min-h-0 p-4 flex items-center justify-center relative overflow-hidden ${
+          previewTool === 'hand' && !cropMode ? 'cursor-grab active:cursor-grabbing' : ''
+        }`}
+      >
+        {/* Compact Preview Tool Mode Strip (floating left-center edge, unobtrusive dark-violet) */}
+        {hasClips && (
+          <div
+            onPointerDown={(e) => e.stopPropagation()}
+            className="absolute left-2.5 top-1/2 -translate-y-1/2 z-30 flex flex-col gap-0.5 p-1 rounded-lg bg-[#141322]/90 border border-[#2d2945] shadow-xl backdrop-blur-sm"
+            role="toolbar"
+            aria-label="Preview editing tools"
+          >
+            {(
+              [
+                { id: 'select' as const, label: 'Select (V)', icon: MousePointer2, disabled: false },
+                { id: 'transform' as const, label: 'Transform (T)', icon: Move, disabled: false },
+                { id: 'text' as const, label: 'Text Edit', icon: Type, disabled: false },
+                { id: 'crop' as const, label: 'Crop (C)', icon: Crop, disabled: !canCropSelected && !cropMode },
+                { id: 'hand' as const, label: 'Pan / Hand (H)', icon: Hand, disabled: false },
+              ] as const
+            ).map(({ id, label, icon: Icon, disabled }) => {
+              const active = id === 'crop' ? cropMode : !cropMode && previewTool === id;
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  disabled={disabled}
+                  onClick={() => onChangePreviewTool(id)}
+                  title={label}
+                  aria-label={label}
+                  className={`w-7 h-7 rounded flex items-center justify-center transition-colors disabled:opacity-30 disabled:pointer-events-none ${
+                    active
+                      ? 'bg-[#7c3aed] text-white shadow'
+                      : 'text-[#9e96c2] hover:text-white hover:bg-[#24203b]'
+                  }`}
+                >
+                  <Icon className="w-3.5 h-3.5" />
+                </button>
+              );
+            })}
+          </div>
+        )}
+
+        {/* Zoom Reset Pill (only visible when zoomed or panned) */}
+        {isViewTransformed && (
+          <button
+            type="button"
+            onPointerDown={(e) => e.stopPropagation()}
+            onClick={handleResetView}
+            title="Reset preview zoom and pan"
+            className="absolute top-2.5 right-2.5 z-30 flex items-center gap-1 px-2 py-1 rounded bg-[#181626]/90 border border-[#3a345c] text-[10px] font-mono text-[#e9d5ff] hover:bg-[#272340] shadow"
+          >
+            <RotateCcw className="w-2.5 h-2.5" />
+            <span>{Math.round(zoom * 100)}%</span>
+          </button>
+        )}
+
         <div
           className="relative max-w-full max-h-full flex items-center justify-center rounded-md overflow-hidden ring-1 ring-[#2a2640] bg-black shadow-2xl"
           style={{
@@ -320,14 +449,16 @@ const PreviewPanelInner: React.FC<PreviewPanelProps> = ({
             width: project.settings.aspectRatio !== '9:16' ? '100%' : undefined,
             maxWidth: '100%',
             maxHeight: '100%',
+            transform: isViewTransformed
+              ? `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`
+              : undefined,
           }}
         >
           <canvas
             ref={canvasRef}
             width={dims.width}
             height={dims.height}
-            onClick={hasClips && !cropMode ? onTogglePlay : undefined}
-            className={`w-full h-full object-contain block ${hasClips && !cropMode ? 'cursor-pointer' : ''}`}
+            className="w-full h-full object-contain block"
           />
 
           {/* Live 8-Handle Interactive Crop Overlay */}
@@ -342,13 +473,25 @@ const PreviewPanelInner: React.FC<PreviewPanelProps> = ({
             />
           )}
 
-          {/* Safe Area / Center / Grid Guides & Interactive Text Drag Handle */}
-          {!cropMode && (anyGuideActive || selectedClip?.kind === 'text') && onMoveTextPosition && (
-            <TextGuidesOverlay
-              guides={guides}
-              selectedTextClip={selectedClip?.kind === 'text' ? selectedClip : null}
+          {/* Static Safe Area / Center / Grid Guides (DOM/SVG only, never exported) */}
+          {!cropMode && anyGuideActive && <TextGuidesOverlay guides={guides} />}
+
+          {/* Direct Preview-to-Timeline Selection & Manipulation Overlay (DOM/SVG only, never exported) */}
+          {!cropMode && hasClips && (
+            <PreviewSelectionOverlay
+              project={project}
               currentTime={currentTime}
-              onMoveTextPosition={onMoveTextPosition}
+              canvasW={dims.width}
+              canvasH={dims.height}
+              mediaMap={mediaMap}
+              guides={guides}
+              previewTool={previewTool}
+              selectedClipIds={selectedClipIds}
+              primarySelectedClipId={selectedClip?.id ?? null}
+              onSelectClips={onSelectClipsFromPreview}
+              onUpdateTransforms={onDirectTransformUpdate}
+              onUpdateTextContent={onUpdateTextContent}
+              onBeginHistoryBatch={onBeginHistoryBatch}
             />
           )}
 
@@ -551,6 +694,17 @@ const PreviewPanelInner: React.FC<PreviewPanelProps> = ({
               <Crop className="w-3.5 h-3.5" />
               <span className="hidden lg:inline">Crop</span>
             </button>
+
+            {onOpenFrameExtractor && (
+              <button
+                onClick={onOpenFrameExtractor}
+                title="Extract frame at current playhead"
+                aria-label="Extract frame"
+                className="flex items-center gap-1 px-1.5 py-1 rounded text-[11px] font-medium border bg-[#1a1829] border-[#2d2945] text-[#cfc9e8] hover:text-[#ddd6fe] hover:border-[#8b5cf6]/60 transition-colors"
+              >
+                <Camera className="w-3.5 h-3.5" />
+              </button>
+            )}
 
             {onUpdateGuides && (
               <div className="relative">

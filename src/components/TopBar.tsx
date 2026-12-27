@@ -11,6 +11,8 @@ import {
   Pencil,
   Cpu,
   Zap,
+  Camera,
+  LayoutTemplate,
 } from 'lucide-react';
 import { PerformanceMode } from '../types/editor';
 import { performanceManager, PerformanceSnapshot } from '../engine/performanceManager';
@@ -29,6 +31,8 @@ interface TopBarProps {
   onOpenSettings: () => void;
   onOpenDesktopKit: () => void;
   onOpenProxyManager: () => void;
+  onOpenFrameExtractor?: () => void;
+  onOpenThumbnailMaker?: () => void;
   proxyGeneratingPct?: number | null;
   performanceMode: PerformanceMode;
   onChangePerformanceMode: (mode: PerformanceMode) => void;
@@ -56,6 +60,8 @@ const TopBarInner: React.FC<TopBarProps> = ({
   onOpenSettings,
   onOpenDesktopKit,
   onOpenProxyManager,
+  onOpenFrameExtractor,
+  onOpenThumbnailMaker,
   proxyGeneratingPct = null,
   performanceMode,
   onChangePerformanceMode,
@@ -209,6 +215,26 @@ const TopBarInner: React.FC<TopBarProps> = ({
           >
             <FolderOpen className="w-3.5 h-3.5" />
           </button>
+          {onOpenFrameExtractor && (
+            <button
+              onClick={onOpenFrameExtractor}
+              title="Frame Extractor"
+              aria-label="Frame Extractor"
+              className="p-1.5 rounded-md text-[#8e87b0] hover:text-[#ddd6fe] hover:bg-[#251f40] transition-colors"
+            >
+              <Camera className="w-3.5 h-3.5" />
+            </button>
+          )}
+          {onOpenThumbnailMaker && (
+            <button
+              onClick={onOpenThumbnailMaker}
+              title="Thumbnail Maker"
+              aria-label="Thumbnail Maker"
+              className="p-1.5 rounded-md text-[#8e87b0] hover:text-[#ddd6fe] hover:bg-[#251f40] transition-colors"
+            >
+              <LayoutTemplate className="w-3.5 h-3.5" />
+            </button>
+          )}
           <button
             onClick={onOpenProxyManager}
             title="Proxy Media Manager"

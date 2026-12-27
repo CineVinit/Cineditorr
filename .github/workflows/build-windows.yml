@@ -1,0 +1,78 @@
+name: Build Windows Desktop App
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Set up Rust stable (MSVC)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install frontend dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Type-check frontend
+        run: npm run lint
+
+      - name: Build production web bundle
+        run: npm run build
+
+      - name: Build Tauri 2 Windows executable and installers
+        run: npx tauri build --target x86_64-pc-windows-msvc
+
+      - name: Verify generated Windows artifacts
+        shell: pwsh
+        run: |
+          $exe = "src-tauri/target/x86_64-pc-windows-msvc/release/CineEditor.exe"
+          if (-not (Test-Path $exe)) {
+            Write-Error "Expected binary not found: $exe"
+            exit 1
+          }
+          Write-Host "Built executable:"
+          Get-Item $exe | Format-Table Name, Length, LastWriteTime
+          Write-Host "Installers:"
+          Get-ChildItem -Path "src-tauri/target/x86_64-pc-windows-msvc/release/bundle" -Recurse -File |
+            Format-Table FullName, Length
+
+      - name: Upload Windows executable (standalone)
+        uses: actions/upload-artifact@v4
+        with:
+          name: CineEditor-windows-x64-exe
+          path: src-tauri/target/x86_64-pc-windows-msvc/release/CineEditor.exe
+          if-no-files-found: error
+
+      - name: Upload Windows installers (MSI and NSIS)
+        uses: actions/upload-artifact@v4
+        with:
+          name: CineEditor-windows-x64-installers
+          path: |
+            src-tauri/target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi
+            src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
+          if-no-files-found: error

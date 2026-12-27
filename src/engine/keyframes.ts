@@ -99,6 +99,23 @@ export function getBasePropertyValue(clip: TimelineClip, prop: KeyframeProperty)
       return clip.textStyle?.maskProgress ?? 100;
     case 'backgroundOpacity':
       return clip.textStyle?.backgroundOpacity ?? 0.65;
+    // Corners & Border
+    case 'cornerRadius':
+      return clip.transform.cornerRadius ?? 0;
+    case 'cornerRadiusTL':
+      return clip.transform.cornerRadiusTL ?? clip.transform.cornerRadius ?? 0;
+    case 'cornerRadiusTR':
+      return clip.transform.cornerRadiusTR ?? clip.transform.cornerRadius ?? 0;
+    case 'cornerRadiusBR':
+      return clip.transform.cornerRadiusBR ?? clip.transform.cornerRadius ?? 0;
+    case 'cornerRadiusBL':
+      return clip.transform.cornerRadiusBL ?? clip.transform.cornerRadius ?? 0;
+    case 'borderWidth':
+      return clip.transform.border?.width ?? 4;
+    case 'borderOpacity':
+      return clip.transform.border?.opacity ?? 1;
+    case 'borderColorMix':
+      return clip.transform.border?.colorMix ?? 0;
   }
 }
 
@@ -213,6 +230,15 @@ export function evaluateTransform(clip: TimelineClip, localTime: number) {
     colorMix: evaluateProperty(clip, 'colorMix', localTime),
     maskProgress: evaluateProperty(clip, 'maskProgress', localTime),
     backgroundOpacity: evaluateProperty(clip, 'backgroundOpacity', localTime),
+    // Corners & Border
+    cornerRadius: evaluateProperty(clip, 'cornerRadius', localTime),
+    cornerRadiusTL: evaluateProperty(clip, 'cornerRadiusTL', localTime),
+    cornerRadiusTR: evaluateProperty(clip, 'cornerRadiusTR', localTime),
+    cornerRadiusBR: evaluateProperty(clip, 'cornerRadiusBR', localTime),
+    cornerRadiusBL: evaluateProperty(clip, 'cornerRadiusBL', localTime),
+    borderWidth: evaluateProperty(clip, 'borderWidth', localTime),
+    borderOpacity: evaluateProperty(clip, 'borderOpacity', localTime),
+    borderColorMix: evaluateProperty(clip, 'borderColorMix', localTime),
   };
 }
 

@@ -9,6 +9,15 @@ import {
 import { clamp, hexToRgb, uid } from '../utils/format';
 import { applyEasing, evaluateTransform } from './keyframes';
 import { buildCanvasFontString } from './fontManager';
+import {
+  CornerRadiiPx,
+  drawRoundedBorder,
+  hasAnyRoundedCorner,
+  resolveCornerRadiiPct,
+  resolveCornerRadiiPx,
+  shouldDrawClipBorder,
+  traceRoundedRect,
+} from './cornerMask';
 
 interface TextBitmapCacheEntry {
   canvas: HTMLCanvasElement;
@@ -425,6 +434,21 @@ export function drawTextOverlay(
         style.backgroundPaddingX ?? 0.45,
         style.backgroundPaddingY ?? 0.25,
         style.backgroundRadius ?? 10,
+        clip.transform.cornerBypass ? 1 : 0,
+        clip.transform.cornersLinked === false ? 0 : 1,
+        evalT.cornerRadius.toFixed(1),
+        evalT.cornerRadiusTL.toFixed(1),
+        evalT.cornerRadiusTR.toFixed(1),
+        evalT.cornerRadiusBR.toFixed(1),
+        evalT.cornerRadiusBL.toFixed(1),
+        clip.transform.border?.enabled ? 1 : 0,
+        clip.transform.border?.color || '',
+        clip.transform.border?.colorAnimTarget || '',
+        evalT.borderColorMix.toFixed(1),
+        evalT.borderWidth.toFixed(1),
+        evalT.borderOpacity.toFixed(2),
+        clip.transform.border?.style || 'solid',
+        clip.transform.border?.position || 'inside',
         lowPerf ? 1 : 0,
       ].join('|')
     : '';
@@ -489,16 +513,51 @@ export function drawTextOverlay(
 
     if (style.backgroundEnabled) {
       const rgb = hexToRgb(style.backgroundColor);
+      const textRadiiPct = resolveCornerRadiiPct(clip, evalT);
+      const useCustomRadii =
+        hasAnyRoundedCorner(textRadiiPct) || Boolean(clip.transform.cornerBypass);
+      const bgRadiiPx: CornerRadiiPx = clip.transform.cornerBypass
+        ? [0, 0, 0, 0]
+        : useCustomRadii
+        ? resolveCornerRadiiPx(boxW, boxH, textRadiiPct)
+        : (() => {
+            const r = Math.min(
+              Math.max(0, (style.backgroundRadius ?? 10) * baseScale),
+              Math.min(boxW, boxH) / 2
+            );
+            return [r, r, r, r] as CornerRadiiPx;
+          })();
       targetCtx.save();
       if (!lowPerf && (style.backgroundBlur ?? 0) > 0) {
         targetCtx.filter = `blur(${((style.backgroundBlur ?? 0) * baseScale * 0.25).toFixed(1)}px)`;
       }
       targetCtx.fillStyle = `rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, ${clamp(evalT.backgroundOpacity, 0, 1)})`;
-      const radius = Math.min((style.backgroundRadius ?? 10) * baseScale, Math.min(boxW, boxH) / 2);
       targetCtx.beginPath();
-      targetCtx.roundRect(boxX, boxY, boxW, boxH, Math.max(0, radius));
+      traceRoundedRect(targetCtx, boxX, boxY, boxW, boxH, bgRadiiPx);
       targetCtx.fill();
       targetCtx.restore();
+
+      const borderWidthPx = Math.max(0, evalT.borderWidth * baseScale);
+      const borderOpacity = clamp(evalT.borderOpacity, 0, 1);
+      if (
+        shouldDrawClipBorder(
+          clip.transform.border,
+          clip.transform.cornerBypass,
+          borderWidthPx,
+          borderOpacity
+        ) &&
+        clip.transform.border
+      ) {
+        drawRoundedBorder(targetCtx, boxX, boxY, boxW, boxH, bgRadiiPx, {
+          color: clip.transform.border.color,
+          colorAnimTarget: clip.transform.border.colorAnimTarget,
+          colorMix: evalT.borderColorMix,
+          widthPx: borderWidthPx,
+          opacity: borderOpacity,
+          style: clip.transform.border.style,
+          position: clip.transform.border.position,
+        });
+      }
     }
 
     if (effectiveBlur > 0.1) {

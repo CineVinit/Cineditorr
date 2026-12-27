@@ -10,6 +10,15 @@ import { clamp, hexToRgb } from '../utils/format';
 import { evaluateProperty, evaluateTransform } from './keyframes';
 import { resolvePlaybackUrl } from './proxyEngine';
 import { clearTextBitmapCache, drawTextOverlay } from './textRenderer';
+import {
+  clearCornerMaskCache,
+  clipRoundedRect,
+  drawRoundedBorder,
+  hasAnyRoundedCorner,
+  resolveCornerRadiiPct,
+  resolveCornerRadiiPx,
+  shouldDrawClipBorder,
+} from './cornerMask';
 
 export interface MediaElementCache {
   videos: Map<string, HTMLVideoElement>;
@@ -63,6 +72,7 @@ export function disposeMediaElementCache(cache: MediaElementCache): void {
   cache.audios.clear();
   cache.audioLastUsed.clear();
   clearTextBitmapCache();
+  clearCornerMaskCache();
 }
 
 /**
@@ -568,9 +578,42 @@ export function renderFrame(
           ctx.filter = filterStr;
         }
 
+        const baseScale = height / 720;
+        const cornerRadiiPct = isCropTarget ? ([0, 0, 0, 0] as [number, number, number, number]) : resolveCornerRadiiPct(clip, evalT);
+        const borderWidthPx = Math.max(0, evalT.borderWidth * baseScale);
+        const borderOpacity = clamp(evalT.borderOpacity, 0, 1);
+        const needsMask = !isCropTarget && hasAnyRoundedCorner(cornerRadiiPct);
+        const needsBorder =
+          !isCropTarget &&
+          shouldDrawClipBorder(
+            clip.transform.border,
+            clip.transform.cornerBypass,
+            borderWidthPx,
+            borderOpacity
+          );
+
+        const drawBoxBorder = (bw: number, bh: number, radiiPx: [number, number, number, number]) => {
+          if (!needsBorder || !clip.transform.border) return;
+          if (filterStr !== 'none') ctx.filter = 'none';
+          drawRoundedBorder(ctx, -bw / 2, -bh / 2, bw, bh, radiiPx, {
+            color: clip.transform.border.color,
+            colorAnimTarget: clip.transform.border.colorAnimTarget,
+            colorMix: evalT.borderColorMix,
+            widthPx: borderWidthPx,
+            opacity: borderOpacity,
+            style: clip.transform.border.style,
+            position: clip.transform.border.position,
+          });
+        };
+
         if (clip.kind === 'color') {
           const cw = width * (cwPct / 100);
           const ch = height * (chPct / 100);
+          const radiiPx = resolveCornerRadiiPx(cw, ch, cornerRadiiPct);
+          if (needsMask) {
+            ctx.save();
+            clipRoundedRect(ctx, -cw / 2, -ch / 2, cw, ch, radiiPx);
+          }
           if (clip.colorGradient) {
             const rad = ((clip.colorGradient.angle ?? 135) * Math.PI) / 180;
             const span = Math.hypot(cw, ch) / 2;
@@ -584,6 +627,8 @@ export function renderFrame(
             ctx.fillStyle = clip.color || '#1e293b';
           }
           ctx.fillRect(-cw / 2, -ch / 2, cw, ch);
+          if (needsMask) ctx.restore();
+          drawBoxBorder(cw, ch, radiiPx);
         } else if (clip.mediaId) {
           const asset = mediaMap.get(clip.mediaId);
           if (!asset || asset.missing) {
@@ -658,6 +703,11 @@ export function renderFrame(
               }
               // scalingMode === 'fill' stretches to exact dw = width, dh = height
 
+              const radiiPx = resolveCornerRadiiPx(dw, dh, cornerRadiiPct);
+              if (needsMask) {
+                ctx.save();
+                clipRoundedRect(ctx, -dw / 2, -dh / 2, dw, dh, radiiPx);
+              }
               if (clip.effects.chromaKeyEnabled) {
                 const keyed = applyChromaKeyToSource(
                   source,
@@ -680,6 +730,8 @@ export function renderFrame(
               } else {
                 ctx.drawImage(source, drawSx, drawSy, drawSw, drawSh, -dw / 2, -dh / 2, dw, dh);
               }
+              if (needsMask) ctx.restore();
+              drawBoxBorder(dw, dh, radiiPx);
             }
           }
         }

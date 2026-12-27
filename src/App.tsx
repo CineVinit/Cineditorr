@@ -11,6 +11,7 @@ import {
   MediaAsset,
   PerformanceMode,
   PreviewResolution,
+  PreviewToolMode,
   ProjectData,
   ProxyPlaybackMode,
   TextStyle,
@@ -27,7 +28,7 @@ import { clamp, uid } from './utils/format';
 import { parseSubtitleFile } from './engine/subtitleEngine';
 import { replaceFontInProject } from './engine/fontManager';
 import { TitleCardTemplate } from './data/typographyPresets';
-import { createColorMatteAsset, importMediaFile } from './engine/mediaEngine';
+import { createColorMatteAsset, importMediaFile, importMediaFromPath } from './engine/mediaEngine';
 import {
   computeClipEffectiveAudioVolume,
   computeClipSourceTime,
@@ -42,11 +43,25 @@ import { getProjectDuration } from './engine/exportEngine';
 import { ANIMATION_PRESETS, evaluateTransform, upsertKeyframe } from './engine/keyframes';
 import {
   clearAutosave,
+  clearAutosaveDesktop,
   loadAutosave,
+  loadAutosaveDesktop,
+  openProjectDesktop,
   parseProjectJson,
+  readProjectDesktopFromPath,
   saveAutosave,
+  saveAutosaveDesktop,
+  saveProjectDesktop,
   saveProjectToFile,
 } from './engine/projectStorage';
+import {
+  getLaunchProjectFile,
+  isTauriDesktop,
+  pickMediaFilesNative,
+  revokeObjectUrlSafe,
+  setWindowTitleNative,
+  toggleFullscreenNative,
+} from './desktop/tauriBridge';
 import { TopBar } from './components/TopBar';
 import { MediaPanel } from './components/MediaPanel';
 import { PreviewPanel } from './components/PreviewPanel';
@@ -58,7 +73,15 @@ import { SettingsModal } from './components/SettingsModal';
 import { DesktopKitModal } from './components/DesktopKitModal';
 import { RelinkModal } from './components/RelinkModal';
 import { ProxyManagerModal } from './components/ProxyManagerModal';
+import { FrameExtractorModal } from './components/FrameExtractorModal';
+import { ThumbnailMakerModal } from './components/ThumbnailMakerModal';
 import { CropRect, fitCropRectToAspect } from './components/CropOverlay';
+import { DirectTransformUpdate } from './components/PreviewSelectionOverlay';
+import {
+  buildMediaAssetFromCapturedFrame,
+  CapturedFrameItem,
+  MAX_CAPTURED_FRAMES_MEMORY,
+} from './engine/frameExtractor';
 import {
   clearUnusedProxies,
   deleteProxyBlob,
@@ -121,6 +144,11 @@ export default function App() {
   const [unsaved, setUnsaved] = useState(false);
 
   const [selectedClipId, setSelectedClipId] = useState<string | null>(null);
+  const [selectedClipIds, setSelectedClipIds] = useState<string[]>([]);
+  const [selectionSource, setSelectionSource] = useState<'preview' | 'timeline' | null>(null);
+  const [selectionRevision, setSelectionRevision] = useState(0);
+  const [previewTool, setPreviewTool] = useState<PreviewToolMode>('select');
+  const [autoKfEnabled, setAutoKfEnabled] = useState(true);
   const [activeFolderId, setActiveFolderId] = useState<string | null>(null);
   const [currentTime, setCurrentTime] = useState(0);
   const [isPlaying, setIsPlaying] = useState(false);
@@ -146,10 +174,17 @@ export default function App() {
   const [proxyPromptAssetIds, setProxyPromptAssetIds] = useState<string[]>([]);
   const [desktopKitOpen, setDesktopKitOpen] = useState(false);
   const [relinkOpen, setRelinkOpen] = useState(false);
+  const [frameExtractorOpen, setFrameExtractorOpen] = useState(false);
+  const [frameExtractorMediaId, setFrameExtractorMediaId] = useState<string | null>(null);
+  const [thumbnailMakerOpen, setThumbnailMakerOpen] = useState(false);
+  const [thumbnailInitialFrame, setThumbnailInitialFrame] = useState<CapturedFrameItem | null>(null);
+  const [capturedFrames, setCapturedFrames] = useState<CapturedFrameItem[]>([]);
   const [importing, setImporting] = useState(false);
   const [importError, setImportError] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
-  const [recoveryCandidate, setRecoveryCandidate] = useState<ProjectData | null>(() => loadAutosave());
+  const [recoveryCandidate, setRecoveryCandidate] = useState<ProjectData | null>(() =>
+    isTauriDesktop() ? null : loadAutosave()
+  );
 
   const [effectivePreviewRes, setEffectivePreviewRes] = useState<PreviewResolution>(
     () => project.settings.previewResolution
@@ -162,6 +197,7 @@ export default function App() {
 
   const projectFileInputRef = useRef<HTMLInputElement>(null);
   const globalImportInputRef = useRef<HTMLInputElement>(null);
+  const currentProjectPathRef = useRef<string | null>(null);
   const mediaCacheRef = useRef(createMediaElementCache());
   const projectRef = useRef(project);
   projectRef.current = project;
@@ -264,8 +300,8 @@ export default function App() {
       proxyQueueRef.current = [];
       disposeMediaElementCache(cache);
       projectRef.current.media.forEach((m) => {
-        if (m.objectUrl) URL.revokeObjectURL(m.objectUrl);
-        if (m.proxy?.objectUrl) URL.revokeObjectURL(m.proxy.objectUrl);
+        revokeObjectUrlSafe(m.objectUrl);
+        revokeObjectUrlSafe(m.proxy?.objectUrl);
       });
     };
   }, []);
@@ -620,10 +656,56 @@ export default function App() {
     const ms = Math.max(8, project.settings.autosaveSeconds) * 1000;
     const timer = window.setInterval(() => {
       if (isPlayingRef.current) return;
-      saveAutosave(projectRef.current);
+      if (isTauriDesktop()) {
+        void saveAutosaveDesktop(projectRef.current);
+      } else {
+        saveAutosave(projectRef.current);
+      }
     }, ms);
     return () => window.clearInterval(timer);
   }, [unsaved, project.settings.autosaveSeconds]);
+
+  // Sync native Windows window title with project name and dirty indicator
+  useEffect(() => {
+    if (!isTauriDesktop()) return;
+    void setWindowTitleNative(`CineEditor — ${project.name}${unsaved ? ' *' : ''}`);
+  }, [project.name, unsaved]);
+
+  // On desktop launch: open associated .cineproj CLI arg if present, else check native autosave
+  useEffect(() => {
+    if (!isTauriDesktop()) return;
+    let cancelled = false;
+    (async () => {
+      const launchPath = await getLaunchProjectFile();
+      if (cancelled) return;
+      if (launchPath) {
+        try {
+          const loaded = await readProjectDesktopFromPath(launchPath);
+          if (cancelled) return;
+          currentProjectPathRef.current = launchPath;
+          disposeMediaElementCache(mediaCacheRef.current);
+          setProject(loaded);
+          setHistoryPast([]);
+          setHistoryFuture([]);
+          setSelectedClipId(null);
+          setCurrentTime(0);
+          setUnsaved(false);
+          if (loaded.media.some((m) => m.missing)) setRelinkOpen(true);
+          showToast(`Opened "${loaded.name}"`);
+          return;
+        } catch (err) {
+          setImportError(err instanceof Error ? err.message : 'Could not open launch project.');
+        }
+      }
+      const nativeAuto = await loadAutosaveDesktop();
+      if (!cancelled && nativeAuto) {
+        setRecoveryCandidate(nativeAuto);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [showToast]);
 
   // History helper (uses dynamic budget.maxHistory to cap RAM on low-end PCs)
   const commitChange = useCallback(
@@ -937,6 +1019,88 @@ export default function App() {
     [activeFolderId, commitChange, enqueueProxyGeneration, showToast]
   );
 
+  const handleImportMediaPaths = useCallback(
+    async (paths: string[]) => {
+      if (paths.length === 0) return;
+      setImportError(null);
+      setImporting(true);
+      const imported: MediaAsset[] = [];
+      const errors: string[] = [];
+
+      for (const filePath of paths) {
+        try {
+          const asset = await importMediaFromPath(filePath, activeFolderId);
+          imported.push(asset);
+        } catch (err) {
+          errors.push(err instanceof Error ? err.message : `Failed to import ${filePath}`);
+        }
+      }
+
+      if (imported.length > 0) {
+        commitChange((prev) => {
+          const nextMedia = [...prev.media, ...imported];
+          const nextClips = [...prev.clips];
+          if (prev.clips.length === 0) {
+            const first = imported[0];
+            const targetTrack =
+              first.kind === 'audio'
+                ? prev.tracks.find((t) => t.kind === 'audio')
+                : prev.tracks.find((t) => t.kind === 'video');
+            if (targetTrack) {
+              nextClips.push({
+                id: uid('clip'),
+                trackId: targetTrack.id,
+                mediaId: first.id,
+                kind: first.kind,
+                name: first.name,
+                startTime: 0,
+                duration: first.duration,
+                sourceStart: 0,
+                sourceDuration: first.duration,
+                speed: 1,
+                reversed: false,
+                freezeFrame: false,
+                volume: 1,
+                pan: 0,
+                muted: false,
+                fadeIn: 0,
+                fadeOut: 0,
+                transform: defaultTransform(),
+                effects: defaultEffects(),
+                transitionIn: { type: 'none', duration: 0.6 },
+                transitionOut: { type: 'none', duration: 0.6 },
+                keyframes: {},
+                color: first.color,
+              });
+            }
+          }
+          return { ...prev, media: nextMedia, clips: nextClips };
+        });
+        showToast(`Imported ${imported.length} file${imported.length > 1 ? 's' : ''}`);
+      }
+      if (errors.length > 0) {
+        setImportError(errors[0]);
+      }
+      setImporting(false);
+    },
+    [activeFolderId, commitChange, showToast]
+  );
+
+  const handleTriggerImport = useCallback(async () => {
+    if (isTauriDesktop()) {
+      try {
+        const picked = await pickMediaFilesNative();
+        if (picked && picked.length > 0) {
+          await handleImportMediaPaths(picked);
+        }
+      } catch (err) {
+        setImportError(err instanceof Error ? err.message : 'Could not open import dialog.');
+      }
+      return;
+    }
+    globalImportInputRef.current?.click();
+  }, [handleImportMediaPaths]);
+
   // Add clip from media asset to a compatible track
   const addAssetToTrack = useCallback(
     (asset: MediaAsset, trackId?: string, startTime?: number) => {
@@ -986,6 +1150,117 @@ export default function App() {
       });
     },
     [commitChange]
+  );
+
+  const handleRecordCapturedFrame = useCallback((item: CapturedFrameItem) => {
+    setCapturedFrames((prev) => {
+      const next = [item, ...prev.filter((p) => p.id !== item.id)];
+      return next.slice(0, MAX_CAPTURED_FRAMES_MEMORY);
+    });
+  }, []);
+
+  const handleAddExtractedFrameToLibrary = useCallback(
+    (
+      blob: Blob,
+      name: string,
+      width: number,
+      height: number,
+      previewUrl: string,
+      meta: { mediaId?: string; mediaName: string; timestamp: number },
+      alsoAddToTimeline: boolean
+    ) => {
+      const asset = buildMediaAssetFromCapturedFrame(
+        blob,
+        name,
+        width,
+        height,
+        previewUrl,
+        meta,
+        activeFolderId
+      );
+      commitChange((prev) => {
+        const nextMedia = [asset, ...prev.media];
+        if (!alsoAddToTimeline) {
+          return { ...prev, media: nextMedia };
+        }
+        const track =
+          prev.tracks.find((t) => t.kind === 'overlay') ||
+          prev.tracks.find((t) => t.kind === 'video');
+        if (!track) return { ...prev, media: nextMedia };
+        const newClip: TimelineClip = {
+          id: uid('clip'),
+          trackId: track.id,
+          mediaId: asset.id,
+          kind: 'image',
+          name: asset.name,
+          startTime: Math.max(0, playTimeRef.current),
+          duration: asset.duration,
+          sourceStart: 0,
+          sourceDuration: asset.duration,
+          speed: 1,
+          reversed: false,
+          freezeFrame: false,
+          volume: 1,
+          pan: 0,
+          muted: false,
+          fadeIn: 0,
+          fadeOut: 0,
+          transform: defaultTransform(),
+          effects: defaultEffects(),
+          transitionIn: { type: 'none', duration: 0.6 },
+          transitionOut: { type: 'none', duration: 0.6 },
+          keyframes: {},
+          color: asset.color,
+        };
+        setSelectedClipId(newClip.id);
+        setSelectedClipIds([newClip.id]);
+        return { ...prev, media: nextMedia, clips: [...prev.clips, newClip] };
+      });
+      showToast(
+        alsoAddToTimeline
+          ? `Added frame "${name}" to Media Library & Timeline`
+          : `Added frame "${name}" to Media Library`
+      );
+    },
+    [activeFolderId, commitChange, showToast]
+  );
+
+  const handleAddThumbnailToLibrary = useCallback(
+    (blob: Blob, name: string, width: number, height: number) => {
+      const previewUrl = URL.createObjectURL(blob);
+      const asset = buildMediaAssetFromCapturedFrame(
+        blob,
+        name,
+        width,
+        height,
+        previewUrl,
+        { mediaName: 'Thumbnail Maker', timestamp: 0 },
+        activeFolderId
+      );
+      commitChange((prev) => ({ ...prev, media: [asset, ...prev.media] }));
+      showToast(`Saved thumbnail "${name}" to Media Library`);
+    },
+    [activeFolderId, commitChange, showToast]
+  );
+
+  const handleOpenFrameExtractor = useCallback((mediaId?: string | null) => {
+    setIsPlaying(false);
+    setFrameExtractorMediaId(mediaId ?? null);
+    setFrameExtractorOpen(true);
+  }, []);
+
+  const handleOpenThumbnailMaker = useCallback((frame?: CapturedFrameItem | null) => {
+    setIsPlaying(false);
+    setThumbnailInitialFrame(frame ?? null);
+    setThumbnailMakerOpen(true);
+  }, []);
+
+  const handleOpenInThumbnailMakerFromExtractor = useCallback(
+    (frame: CapturedFrameItem) => {
+      setFrameExtractorOpen(false);
+      handleOpenThumbnailMaker(frame);
+    },
+    [handleOpenThumbnailMaker]
   );
 
   const handleAddColorMatte = useCallback(
@@ -1379,14 +1654,18 @@ export default function App() {
   }, [commitChange, selectedClipId, showToast]);
 
   const handleDeleteSelected = useCallback(() => {
-    if (!selectedClipId) return;
+    const idsToDelete =
+      selectedClipIds.length > 0 ? selectedClipIds : selectedClipId ? [selectedClipId] : [];
+    if (idsToDelete.length === 0) return;
+    const removeSet = new Set(idsToDelete);
     commitChange((prev) => ({
       ...prev,
-      clips: prev.clips.filter((c) => c.id !== selectedClipId),
+      clips: prev.clips.filter((c) => !removeSet.has(c.id)),
     }));
     setSelectedClipId(null);
-    showToast('Clip removed');
-  }, [commitChange, selectedClipId, showToast]);
+    setSelectedClipIds([]);
+    showToast(idsToDelete.length > 1 ? `Removed ${idsToDelete.length} clips` : 'Clip removed');
+  }, [commitChange, selectedClipId, selectedClipIds, showToast]);
 
   const cloneSingleClip = (src: TimelineClip, startTime: number): TimelineClip => ({
     ...src,
@@ -1458,18 +1737,144 @@ export default function App() {
     [commitChange]
   );
 
-  const handleMoveTextPosition = useCallback(
-    (clipId: string, posX: number, posY: number) => {
-      setProject((prev) => ({
-        ...prev,
-        clips: prev.clips.map((c) =>
-          c.id === clipId ? { ...c, transform: { ...c.transform, positionX: posX, positionY: posY } } : c
-        ),
-      }));
-      setUnsaved(true);
+  const applySelection = useCallback(
+    (ids: string[], primaryId: string | null | undefined, source: 'preview' | 'timeline') => {
+      const deduped = Array.from(new Set(ids));
+      const nextPrimary =
+        primaryId !== undefined
+          ? primaryId
+          : deduped.length > 0
+          ? deduped[deduped.length - 1]
+          : null;
+      setSelectedClipIds(deduped);
+      setSelectedClipId(nextPrimary);
+      setSelectionSource(source);
+      setSelectionRevision((r) => r + 1);
     },
     []
   );
+
+  const handleSelectClipsFromPreview = useCallback(
+    (ids: string[], primaryId?: string | null) => {
+      applySelection(ids, primaryId, 'preview');
+    },
+    [applySelection]
+  );
+
+  const handleSelectClipsFromTimeline = useCallback(
+    (ids: string[], primaryId?: string | null) => {
+      applySelection(ids, primaryId, 'timeline');
+    },
+    [applySelection]
+  );
+
+  const handleSelectSingleFromTimeline = useCallback(
+    (clipId: string | null) => {
+      applySelection(clipId ? [clipId] : [], clipId, 'timeline');
+    },
+    [applySelection]
+  );
+
+  const handleDirectTransformUpdate = useCallback(
+    (updates: DirectTransformUpdate[]) => {
+      if (updates.length === 0) return;
+      const map = new Map<string, DirectTransformUpdate>();
+      for (const u of updates) map.set(u.clipId, u);
+      const tNow = playTimeRef.current;
+
+      setProject((prev) => ({
+        ...prev,
+        clips: prev.clips.map((c) => {
+          const u = map.get(c.id);
+          if (!u) return c;
+
+          const nextTransform = { ...c.transform };
+          if (u.positionX !== undefined) nextTransform.positionX = u.positionX;
+          if (u.positionY !== undefined) nextTransform.positionY = u.positionY;
+          if (u.scaleX !== undefined) nextTransform.scaleX = u.scaleX;
+          if (u.scaleY !== undefined) nextTransform.scaleY = u.scaleY;
+          if (u.rotation !== undefined) nextTransform.rotation = u.rotation;
+          if (u.cornerRadius !== undefined) nextTransform.cornerRadius = u.cornerRadius;
+          if (u.cornerRadiusTL !== undefined) nextTransform.cornerRadiusTL = u.cornerRadiusTL;
+          if (u.cornerRadiusTR !== undefined) nextTransform.cornerRadiusTR = u.cornerRadiusTR;
+          if (u.cornerRadiusBR !== undefined) nextTransform.cornerRadiusBR = u.cornerRadiusBR;
+          if (u.cornerRadiusBL !== undefined) nextTransform.cornerRadiusBL = u.cornerRadiusBL;
+
+          const localTime = Number(clamp(tNow - c.startTime, 0, c.duration).toFixed(3));
+          let nextKeyframes = c.keyframes;
+          let kfModified = false;
+
+          const maybeStamp = (prop: KeyframeProperty, value: number | undefined) => {
+            if (value === undefined) return;
+            const shouldAutoStamp =
+              autoKfEnabled &&
+              (c.armedAnimationProps?.includes(prop) || (c.keyframes[prop]?.length || 0) > 0);
+            if (!shouldAutoStamp) return;
+            if (!kfModified) {
+              nextKeyframes = { ...c.keyframes };
+              kfModified = true;
+            }
+            nextKeyframes[prop] = upsertKeyframe(nextKeyframes[prop], {
+              id: uid('kf'),
+              time: localTime,
+              value,
+              easing: 'easeInOut',
+              enabled: true,
+            });
+          };
+
+          maybeStamp('positionX', u.positionX);
+          maybeStamp('positionY', u.positionY);
+          maybeStamp('scaleX', u.scaleX);
+          maybeStamp('scaleY', u.scaleY);
+          maybeStamp('rotation', u.rotation);
+          maybeStamp('cornerRadius', u.cornerRadius);
+          maybeStamp('cornerRadiusTL', u.cornerRadiusTL);
+          maybeStamp('cornerRadiusTR', u.cornerRadiusTR);
+          maybeStamp('cornerRadiusBR', u.cornerRadiusBR);
+          maybeStamp('cornerRadiusBL', u.cornerRadiusBL);
+
+          return {
+            ...c,
+            transform: nextTransform,
+            keyframes: kfModified ? nextKeyframes : c.keyframes,
+          };
+        }),
+      }));
+      setUnsaved(true);
+    },
+    [autoKfEnabled]
+  );
+
+  const handleUpdateTextContent = useCallback((clipId: string, text: string) => {
+    setProject((prev) => ({
+      ...prev,
+      clips: prev.clips.map((c) => {
+        if (c.id !== clipId || !c.textStyle) return c;
+        const nextName = text.trim().slice(0, 28) || 'Text';
+        return {
+          ...c,
+          name: nextName,
+          textStyle: { ...c.textStyle, text },
+        };
+      }),
+    }));
+    setUnsaved(true);
+  }, []);
+
+  // Keep selectedClipIds pruned when clips are deleted/removed externally
+  useEffect(() => {
+    const valid = new Set(project.clips.map((c) => c.id));
+    setSelectedClipIds((prev) => {
+      if (prev.length === 0 && !selectedClipId) return prev;
+      const filtered = prev.filter((id) => valid.has(id));
+      if (filtered.length !== prev.length) return filtered;
+      if (selectedClipId && valid.has(selectedClipId) && !prev.includes(selectedClipId)) {
+        return [selectedClipId];
+      }
+      return prev;
+    });
+  }, [project.clips, selectedClipId]);
 
   const handleToggleFreeze = useCallback(
     (clipId: string) => {
@@ -1636,7 +2041,30 @@ export default function App() {
       }));
     }
     setCropMode(true);
+    setPreviewTool('crop');
   }, [cropMode, selectedClipId, showToast, syncMediaElementsAt]);
+
+  // Return cleanly to select tool when exiting crop mode
+  useEffect(() => {
+    if (!cropMode && previewTool === 'crop') {
+      setPreviewTool('select');
+    }
+  }, [cropMode, previewTool]);
+
+  const handleChangePreviewTool = useCallback(
+    (tool: PreviewToolMode) => {
+      if (tool === 'crop') {
+        if (!cropMode) handleToggleCropMode();
+        return;
+      }
+      if (cropMode) {
+        setCropMode(false);
+        preCropSnapshotRef.current = null;
+      }
+      setPreviewTool(tool);
+    },
+    [cropMode, handleToggleCropMode]
+  );
 
   const handleApplyCrop = useCallback(() => {
     const snap = preCropSnapshotRef.current;
@@ -1820,17 +2248,59 @@ export default function App() {
     []
   );
 
-  const handleSaveProject = useCallback(() => {
+  const handleSaveProject = useCallback(async () => {
+    if (isTauriDesktop()) {
+      try {
+        const savedPath = await saveProjectDesktop(
+          projectRef.current,
+          currentProjectPathRef.current
+        );
+        if (!savedPath) return;
+        currentProjectPathRef.current = savedPath;
+        setUnsaved(false);
+        showToast(`Saved "${projectRef.current.name}"`);
+      } catch (err) {
+        setImportError(err instanceof Error ? err.message : 'Could not save project file.');
+      }
+      return;
+    }
     saveProjectToFile(projectRef.current);
     setUnsaved(false);
     showToast('Saved .cineproj file');
   }, [showToast]);
+
+  const handleOpenProjectClick = useCallback(async () => {
+    if (isTauriDesktop()) {
+      try {
+        const result = await openProjectDesktop();
+        if (!result) return;
+        currentProjectPathRef.current = result.path;
+        disposeMediaElementCache(mediaCacheRef.current);
+        setProject(result.project);
+        setHistoryPast([]);
+        setHistoryFuture([]);
+        setSelectedClipId(null);
+        setCurrentTime(0);
+        setUnsaved(false);
+        rehydrateCachedProxies(result.project.media);
+        if (result.project.media.some((m) => m.missing)) {
+          setRelinkOpen(true);
+        }
+        showToast(`Opened "${result.project.name}"`);
+      } catch (err) {
+        setImportError(err instanceof Error ? err.message : 'Could not open project file.');
+      }
+      return;
+    }
+    projectFileInputRef.current?.click();
+  }, [rehydrateCachedProxies, showToast]);
 
   const handleOpenProjectFile = useCallback(
     async (file: File) => {
       try {
         const raw = await file.text();
         const loaded = parseProjectJson(raw);
+        currentProjectPathRef.current = null;
         disposeMediaElementCache(mediaCacheRef.current);
         setProject(loaded);
         setHistoryPast([]);
@@ -1900,9 +2370,10 @@ export default function App() {
     proxyQueueRef.current = [];
     disposeMediaElementCache(mediaCacheRef.current);
     projectRef.current.media.forEach((m) => {
-      if (m.objectUrl) URL.revokeObjectURL(m.objectUrl);
-      if (m.proxy?.objectUrl) URL.revokeObjectURL(m.proxy.objectUrl);
+      revokeObjectUrlSafe(m.objectUrl);
+      revokeObjectUrlSafe(m.proxy?.objectUrl);
     });
+    currentProjectPathRef.current = null;
     setProxyPromptAssetIds([]);
     setProject(createDefaultProject());
     setHistoryPast([]);
@@ -1910,7 +2381,11 @@ export default function App() {
     setSelectedClipId(null);
     setCurrentTime(0);
     setUnsaved(false);
-    clearAutosave();
+    if (isTauriDesktop()) {
+      void clearAutosaveDesktop();
+    } else {
+      clearAutosave();
+    }
     showToast('Started a new project');
   }, [showToast]);
 
@@ -1982,6 +2457,38 @@ export default function App() {
       } else if (e.key === 'Escape' && cropMode) {
         e.preventDefault();
         handleCancelCrop();
+      } else if (e.key === 'Escape' && !cropMode && (selectedClipId || selectedClipIds.length > 0)) {
+        e.preventDefault();
+        applySelection([], null, 'preview');
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a') {
+        e.preventDefault();
+        const t = playTimeRef.current;
+        const p = projectRef.current;
+        const visibleTracks = new Set(
+          p.tracks.filter((tr) => tr.kind !== 'audio' && tr.visible && !tr.locked).map((tr) => tr.id)
+        );
+        const visibleIds = p.clips
+          .filter(
+            (c) =>
+              c.kind !== 'audio' &&
+              visibleTracks.has(c.trackId) &&
+              t >= c.startTime &&
+              t <= c.startTime + c.duration
+          )
+          .map((c) => c.id);
+        applySelection(visibleIds, visibleIds[visibleIds.length - 1] ?? null, 'preview');
+        if (visibleIds.length > 0) {
+          showToast(`Selected ${visibleIds.length} visible object${visibleIds.length === 1 ? '' : 's'}`);
+        }
+      } else if ((e.key === 'v' || e.key === 'V') && !e.ctrlKey && !e.metaKey) {
+        e.preventDefault();
+        handleChangePreviewTool('select');
+      } else if ((e.key === 'h' || e.key === 'H') && !e.ctrlKey && !e.metaKey) {
+        e.preventDefault();
+        handleChangePreviewTool('hand');
+      } else if ((e.key === 't' || e.key === 'T') && !e.ctrlKey && !e.metaKey) {
+        e.preventDefault();
+        handleChangePreviewTool('transform');
       } else if (e.key === 'Enter' && cropMode) {
         e.preventDefault();
         handleApplyCrop();
@@ -1995,16 +2502,27 @@ export default function App() {
           e.preventDefault();
           handlePasteClip();
         }
+      } else if (e.key === 'F11') {
+        e.preventDefault();
+        if (isTauriDesktop()) {
+          void toggleFullscreenNative();
+        } else if (!document.fullscreenElement) {
+          document.documentElement.requestFullscreen?.().catch(() => undefined);
+        } else {
+          document.exitFullscreen?.().catch(() => undefined);
+        }
       }
     };
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
+    applySelection,
     commitChange,
     cropMode,
     handleApplyCrop,
     handleCancelCrop,
+    handleChangePreviewTool,
     handleCopySelected,
     handleDeleteSelected,
     handleDuplicateSelected,
@@ -2019,6 +2537,8 @@ export default function App() {
     handleTogglePlay,
     handleUndo,
     selectedClipId,
+    selectedClipIds,
+    showToast,
   ]);
 
   // Resizable panel pointer helpers
@@ -2100,8 +2620,8 @@ export default function App() {
         onUndo={handleUndo}
         onRedo={handleRedo}
         onNewProject={handleNewProject}
-        onOpenProject={() => projectFileInputRef.current?.click()}
-        onSaveProject={handleSaveProject}
+        onOpenProject={() => void handleOpenProjectClick()}
+        onSaveProject={() => void handleSaveProject()}
         onOpenExport={() => {
           setIsPlaying(false);
           setExportOpen(true);
@@ -2112,6 +2632,8 @@ export default function App() {
         }}
         onOpenDesktopKit={() => setDesktopKitOpen(true)}
         onOpenProxyManager={() => setProxyManagerOpen(true)}
+        onOpenFrameExtractor={() => handleOpenFrameExtractor(selectedClip?.mediaId ?? null)}
+        onOpenThumbnailMaker={() => handleOpenThumbnailMaker(null)}
         proxyGeneratingPct={proxyGeneratingPct}
         performanceMode={project.settings.performanceMode ?? 'auto'}
         onChangePerformanceMode={(mode: PerformanceMode) => {
@@ -2210,7 +2732,11 @@ export default function App() {
             </button>
             <button
               onClick={() => {
-                clearAutosave();
+                if (isTauriDesktop()) {
+                  void clearAutosaveDesktop();
+                } else {
+                  clearAutosave();
+                }
                 setRecoveryCandidate(null);
               }}
               className="px-2.5 py-1 rounded bg-[#232b38] text-[#cbd2df] hover:text-white"
@@ -2272,6 +2798,9 @@ export default function App() {
                     }))
                   }
                   onImportFiles={handleImportFiles}
+                  onTriggerNativeImport={
+                    isTauriDesktop() ? () => void handleTriggerImport() : undefined
+                  }
                   onImportSrt={handleImportSrt}
                   onDeleteMedia={(mediaId) => {
                     handleCancelProxy(mediaId);
@@ -2412,6 +2941,13 @@ export default function App() {
               masterVolume={masterVolume}
               masterMuted={masterMuted}
               selectedClip={selectedClip}
+              selectedClipIds={selectedClipIds}
+              previewTool={previewTool}
+              onChangePreviewTool={handleChangePreviewTool}
+              onSelectClipsFromPreview={handleSelectClipsFromPreview}
+              onDirectTransformUpdate={handleDirectTransformUpdate}
+              onUpdateTextContent={handleUpdateTextContent}
+              onBeginHistoryBatch={beginHistoryBatch}
               cropMode={cropMode}
               onToggleCropMode={handleToggleCropMode}
               onApplyCrop={handleApplyCrop}
@@ -2464,9 +3000,9 @@ export default function App() {
                 if (vol > 0 && masterMuted) setMasterMuted(false);
               }}
               onToggleMasterMute={() => setMasterMuted((m) => !m)}
-              onTriggerImport={() => globalImportInputRef.current?.click()}
+              onTriggerImport={() => void handleTriggerImport()}
               onUpdateGuides={handleUpdateGuides}
-              onMoveTextPosition={handleMoveTextPosition}
+              onOpenFrameExtractor={() => handleOpenFrameExtractor(selectedClip?.mediaId ?? null)}
               mediaCache={mediaCacheRef.current}
             />
 
@@ -2537,6 +3073,8 @@ export default function App() {
               onToggleFreeze={handleToggleFreeze}
               onUpdateGuides={handleUpdateGuides}
               onToast={showToast}
+              autoKfEnabled={autoKfEnabled}
+              onToggleAutoKf={() => setAutoKfEnabled((v) => !v)}
             />
           </div>
 
@@ -2555,11 +3093,15 @@ export default function App() {
         currentTime={currentTime}
         totalDuration={totalDuration}
         selectedClipId={selectedClipId}
+        selectedClipIds={selectedClipIds}
+        selectionSource={selectionSource}
+        selectionRevision={selectionRevision}
         cropMode={cropMode}
         keyframeDrawerOpen={keyframeDrawerOpen}
         zoomPxPerSec={zoomPxPerSec}
         height={timelineHeight}
-        onSelectClip={setSelectedClipId}
+        onSelectClip={handleSelectSingleFromTimeline}
+        onSelectClips={handleSelectClipsFromTimeline}
         onSeek={handleSeek}
         onZoomChange={setZoomPxPerSec}
         onSplitAtPlayhead={handleSplitAtPlayhead}
@@ -2568,6 +3110,7 @@ export default function App() {
         onFreezeSelected={() => selectedClipId && handleToggleFreeze(selectedClipId)}
         onToggleCropMode={handleToggleCropMode}
         onToggleKeyframeDrawer={handleToggleKeyframeDrawer}
+        onExtractSelectedFrame={() => handleOpenFrameExtractor(selectedClip?.mediaId ?? null)}
         onAddMarker={() =>
           commitChange((prev) => ({
             ...prev,
@@ -2684,7 +3227,11 @@ export default function App() {
             commitChange((prev) => ({ ...prev, settings: { ...prev.settings, ...patch } }), false)
           }
           onClearAutosave={() => {
-            clearAutosave();
+            if (isTauriDesktop()) {
+              void clearAutosaveDesktop();
+            } else {
+              clearAutosave();
+            }
             setRecoveryCandidate(null);
             showToast('Cleared saved recovery data');
           }}
@@ -2735,6 +3282,29 @@ export default function App() {
           media={project.media}
           onRelinkFiles={handleRelinkFiles}
           onClose={() => setRelinkOpen(false)}
+        />
+      )}
+      {frameExtractorOpen && (
+        <FrameExtractorModal
+          project={project}
+          initialPlayheadTime={playTimeRef.current}
+          initialMediaId={frameExtractorMediaId}
+          capturedFrames={capturedFrames}
+          onRecordCapturedFrame={handleRecordCapturedFrame}
+          onAddFrameToLibrary={handleAddExtractedFrameToLibrary}
+          onOpenInThumbnailMaker={handleOpenInThumbnailMakerFromExtractor}
+          onClose={() => setFrameExtractorOpen(false)}
+        />
+      )}
+      {thumbnailMakerOpen && (
+        <ThumbnailMakerModal
+          project={project}
+          initialPlayheadTime={playTimeRef.current}
+          initialFrame={thumbnailInitialFrame}
+          capturedFrames={capturedFrames}
+          onRecordCapturedFrame={handleRecordCapturedFrame}
+          onAddThumbnailToLibrary={handleAddThumbnailToLibrary}
+          onClose={() => setThumbnailMakerOpen(false)}
         />
       )}
 

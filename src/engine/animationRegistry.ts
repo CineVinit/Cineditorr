@@ -1,6 +1,6 @@
 import { KeyframeProperty, TimelineClip } from '../types/editor';
 
-export type AnimationGroup = 'Transform' | 'Crop' | 'Color & FX' | 'Audio' | 'Text';
+export type AnimationGroup = 'Transform' | 'Crop' | 'Corners' | 'Color & FX' | 'Audio' | 'Text';
 
 export interface AnimatablePropertyDef {
   key: KeyframeProperty;
@@ -30,6 +30,16 @@ export const ANIMATABLE_PROPERTIES: AnimatablePropertyDef[] = [
   { key: 'cropY', label: 'Crop Y', group: 'Crop', min: 0, max: 95, step: 0.5, unit: '%', defaultValue: 0, supports: ['visual'] },
   { key: 'cropWidth', label: 'Crop Width', group: 'Crop', min: 5, max: 100, step: 0.5, unit: '%', defaultValue: 100, supports: ['visual'] },
   { key: 'cropHeight', label: 'Crop Height', group: 'Crop', min: 5, max: 100, step: 0.5, unit: '%', defaultValue: 100, supports: ['visual'] },
+
+  // Corners & Curved Border (visual clips + text backgrounds)
+  { key: 'cornerRadius', label: 'Corner Radius', group: 'Corners', min: 0, max: 50, step: 0.5, unit: '%', defaultValue: 0, supports: ['visual', 'text'] },
+  { key: 'cornerRadiusTL', label: 'Top-Left', group: 'Corners', min: 0, max: 50, step: 0.5, unit: '%', defaultValue: 0, supports: ['visual', 'text'] },
+  { key: 'cornerRadiusTR', label: 'Top-Right', group: 'Corners', min: 0, max: 50, step: 0.5, unit: '%', defaultValue: 0, supports: ['visual', 'text'] },
+  { key: 'cornerRadiusBR', label: 'Bottom-Right', group: 'Corners', min: 0, max: 50, step: 0.5, unit: '%', defaultValue: 0, supports: ['visual', 'text'] },
+  { key: 'cornerRadiusBL', label: 'Bottom-Left', group: 'Corners', min: 0, max: 50, step: 0.5, unit: '%', defaultValue: 0, supports: ['visual', 'text'] },
+  { key: 'borderWidth', label: 'Border Width', group: 'Corners', min: 0, max: 40, step: 0.5, unit: 'px', defaultValue: 4, supports: ['visual', 'text'] },
+  { key: 'borderOpacity', label: 'Border Opacity', group: 'Corners', min: 0, max: 1, step: 0.02, unit: '', defaultValue: 1, supports: ['visual', 'text'] },
+  { key: 'borderColorMix', label: 'Border Color Shift', group: 'Corners', min: 0, max: 100, step: 1, unit: '%', defaultValue: 0, supports: ['visual', 'text'] },
 
   // Video & Color Effects
   { key: 'brightness', label: 'Brightness', group: 'Color & FX', min: 20, max: 200, step: 1, unit: '%', defaultValue: 100, supports: ['visual'] },

@@ -76,6 +76,7 @@ interface PropertySliderRowProps {
   onReset?: () => void;
   keyframe?: PropertyKeyframeBinding;
   labelWidthClass?: string;
+  editableNumber?: boolean;
 }
 
 export const PropertySliderRow: React.FC<PropertySliderRowProps> = ({
@@ -89,6 +90,7 @@ export const PropertySliderRow: React.FC<PropertySliderRowProps> = ({
   onReset,
   keyframe,
   labelWidthClass,
+  editableNumber = false,
 }) => {
   const fillPct = clamp(((value - min) / Math.max(0.0001, max - min)) * 100, 0, 100);
   const formatted = Number.isInteger(step)
@@ -107,8 +109,26 @@ export const PropertySliderRow: React.FC<PropertySliderRowProps> = ({
         onChange={(e) => onChange(parseFloat(e.target.value))}
         className="flex-1 min-w-0 studio-slider studio-slider-filled"
       />
-      <div className="w-[50px] shrink-0 flex items-center justify-end gap-0.5 bg-[#1b192b] border border-[#2d2945] rounded-md px-1.5 py-0.5 text-[11px] font-mono tabular-nums text-[#f0eef9]">
-        <span>{formatted}</span>
+      <div className="w-[56px] shrink-0 flex items-center justify-end gap-0.5 bg-[#1b192b] border border-[#2d2945] rounded-md px-1.5 py-0.5 text-[11px] font-mono tabular-nums text-[#f0eef9] focus-within:border-[#8b5cf6]">
+        {editableNumber ? (
+          <input
+            type="number"
+            min={min}
+            max={max}
+            step={step}
+            value={formatted}
+            onChange={(e) => {
+              const parsed = parseFloat(e.target.value);
+              if (!Number.isNaN(parsed)) {
+                onChange(clamp(parsed, min, max));
+              }
+            }}
+            aria-label={`${label} value`}
+            className="w-full min-w-0 bg-transparent text-right text-[11px] font-mono text-[#f0eef9] outline-none [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
+          />
+        ) : (
+          <span>{formatted}</span>
+        )}
         {suffix && <span className="text-[#9e96c2] text-[10px]">{suffix}</span>}
       </div>
       {onReset && (
