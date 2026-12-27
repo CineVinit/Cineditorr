@@ -290,12 +290,14 @@ export async function probeMediaFfprobe(path: string): Promise<MediaProbeResult 
 export async function generateProxyFfmpeg(
   inputPath: string,
   outputName: string,
-  targetHeight: number
+  targetHeight: number,
+  hwAccelMode?: 'auto' | 'hardware' | 'software'
 ): Promise<string> {
   return invokeNative<string>('generate_proxy_ffmpeg', {
     inputPath,
     outputName,
     targetHeight,
+    hwAccelMode,
   });
 }
 
@@ -379,4 +381,29 @@ export async function saveBinaryFileNative(path: string, blob: Blob): Promise<st
     path,
     bytes: Array.from(new Uint8Array(buf)),
   });
+}
+
+export interface NativeHwAccelReport {
+  ffmpegAvailable: boolean;
+  hwaccels: string[];
+  hwDecoders: string[];
+  hwEncoders: string[];
+}
+
+export async function detectHwAccelNative(): Promise<NativeHwAccelReport | null> {
+  if (!isTauriDesktop()) return null;
+  try {
+    return await invokeNative<NativeHwAccelReport>('detect_hw_accel');
+  } catch {
+    return null;
+  }
+}
+
+export async function clearRenderCacheDirNative(): Promise<number> {
+  if (!isTauriDesktop()) return 0;
+  try {
+    return await invokeNative<number>('clear_render_cache_dir');
+  } catch {
+    return 0;
+  }
 }

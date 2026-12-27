@@ -33,6 +33,7 @@ import {
 } from '../types/editor';
 import { clamp, formatRulerTime } from '../utils/format';
 import { evaluateProperty, getAllKeyframeTimes } from '../engine/keyframes';
+import { performanceManager } from '../engine/performanceManager';
 
 interface TimelinePanelProps {
   project: ProjectData;
@@ -99,18 +100,18 @@ function getTrackIcon(kind: TrackKind) {
   }
 }
 
-const WaveformBars: React.FC<{ samples: number[]; color: string }> = React.memo(
-  ({ samples, color }) => {
+const WaveformBars: React.FC<{ samples: number[]; color: string; maxBars: number }> = React.memo(
+  ({ samples, color, maxBars }) => {
     const bars = useMemo(() => {
       if (!samples || samples.length === 0) return null;
-      const maxBars = Math.min(samples.length, 96);
-      const step = samples.length / maxBars;
+      const cap = Math.min(samples.length, Math.max(16, maxBars));
+      const step = samples.length / cap;
       const out: number[] = [];
-      for (let i = 0; i < maxBars; i++) {
+      for (let i = 0; i < cap; i++) {
         out.push(samples[Math.floor(i * step)] || 0);
       }
       return out;
-    }, [samples]);
+    }, [samples, maxBars]);
 
     const pathD = useMemo(() => {
       if (!bars) return '';
@@ -175,13 +176,26 @@ interface TimelineClipCardProps {
   zoomPxPerSec: number;
   selected: boolean;
   isPrimarySelected?: boolean;
+  waveformBars: number;
+  lowEffects: boolean;
   onSelectClip: (clipId: string, multiToggle?: boolean) => void;
   onStartDrag: (e: React.MouseEvent, clip: TimelineClip) => void;
   onStartTrim: (e: React.MouseEvent, clip: TimelineClip, edge: 'left' | 'right') => void;
 }
 
 const TimelineClipCard: React.FC<TimelineClipCardProps> = React.memo(
-  ({ clip, asset, zoomPxPerSec, selected, isPrimarySelected, onSelectClip, onStartDrag, onStartTrim }) => {
+  ({
+    clip,
+    asset,
+    zoomPxPerSec,
+    selected,
+    isPrimarySelected,
+    waveformBars,
+    lowEffects,
+    onSelectClip,
+    onStartDrag,
+    onStartTrim,
+  }) => {
     const colors = getClipColors(clip.kind);
     const left = clip.startTime * zoomPxPerSec;
     const widthPx = Math.max(14, clip.duration * zoomPxPerSec);
@@ -207,7 +221,9 @@ const TimelineClipCard: React.FC<TimelineClipCardProps> = React.memo(
         className={`group absolute left-0 top-1 bottom-1 rounded-[6px] border overflow-hidden cursor-grab active:cursor-grabbing ${
           selected
             ? isPrimarySelected
-              ? 'ring-2 ring-[#a855f7] shadow-[0_0_12px_rgba(168,85,247,0.4)] z-10'
+              ? lowEffects
+                ? 'ring-2 ring-[#a855f7] z-10'
+                : 'ring-2 ring-[#a855f7] shadow-[0_0_12px_rgba(168,85,247,0.4)] z-10'
               : 'ring-1 ring-[#a78bfa] z-10'
             : 'z-0'
         }`}
@@ -231,9 +247,9 @@ const TimelineClipCard: React.FC<TimelineClipCardProps> = React.memo(
           />
         )}
 
-        {/* Single-path audio waveform */}
+        {/* Single-path audio waveform (adaptive detail by performance tier) */}
         {asset?.waveform && asset.waveform.length > 0 && (
-          <WaveformBars samples={asset.waveform} color={colors.accent} />
+          <WaveformBars samples={asset.waveform} color={colors.accent} maxBars={waveformBars} />
         )}
 
         {/* Memoized volume automation curve */}
@@ -460,8 +476,24 @@ const TimelinePanelInner: React.FC<TimelinePanelProps> = ({
       }
       arr.push(c);
     }
+    // Sort each track's clips once so horizontal virtualization can break early during scroll
+    map.forEach((arr) => {
+      if (arr.length > 1) arr.sort((a, b) => a.startTime - b.startTime);
+    });
     return map;
   }, [project.clips]);
+
+  const trackKindCounts = useMemo(() => {
+    const counts: Record<TrackKind, number> = { video: 0, overlay: 0, text: 0, audio: 0 };
+    for (let i = 0; i < project.tracks.length; i++) {
+      counts[project.tracks[i].kind] += 1;
+    }
+    return counts;
+  }, [project.tracks]);
+
+  const perfBudget = performanceManager.getBudget();
+  const waveformBars = perfBudget.waveformBars;
+  const lowEffects = perfBudget.lowEffects;
 
   const tickStep = useMemo(() => {
     if (zoomPxPerSec >= 120) return 1;
@@ -834,7 +866,7 @@ const TimelinePanelInner: React.FC<TimelinePanelProps> = ({
           >
             {project.tracks.map((track) => {
               const Icon = getTrackIcon(track.kind);
-              const sameKindCount = project.tracks.filter((t) => t.kind === track.kind).length;
+              const sameKindCount = trackKindCounts[track.kind];
               const isTrackActive = selectedTrackIdSet.has(track.id);
               return (
                 <div
@@ -1016,24 +1048,33 @@ const TimelinePanelInner: React.FC<TimelinePanelProps> = ({
                         : ''
                     } ${track.locked ? 'opacity-65' : ''}`}
                   >
-                    {trackClips.map((clip) => {
-                      const clipLeft = clip.startTime * zoomPxPerSec;
-                      const clipRight = clipLeft + Math.max(14, clip.duration * zoomPxPerSec);
-                      if (clipRight < visibleStartPx || clipLeft > visibleEndPx) return null;
-                      return (
-                        <TimelineClipCard
-                          key={clip.id}
-                          clip={clip}
-                          asset={clip.mediaId ? mediaMap.get(clip.mediaId) : undefined}
-                          zoomPxPerSec={zoomPxPerSec}
-                          selected={selectedIdSet.has(clip.id)}
-                          isPrimarySelected={clip.id === selectedClipId}
-                          onSelectClip={handleSelectTimelineClip}
-                          onStartDrag={startClipDrag}
-                          onStartTrim={startClipTrim}
-                        />
-                      );
-                    })}
+                    {(() => {
+                      const nodes: React.ReactNode[] = [];
+                      for (let ci = 0; ci < trackClips.length; ci++) {
+                        const clip = trackClips[ci];
+                        const clipLeft = clip.startTime * zoomPxPerSec;
+                        // Clips are sorted by startTime, so once past visibleEndPx we can stop scanning
+                        if (clipLeft > visibleEndPx) break;
+                        const clipRight = clipLeft + Math.max(14, clip.duration * zoomPxPerSec);
+                        if (clipRight < visibleStartPx) continue;
+                        nodes.push(
+                          <TimelineClipCard
+                            key={clip.id}
+                            clip={clip}
+                            asset={clip.mediaId ? mediaMap.get(clip.mediaId) : undefined}
+                            zoomPxPerSec={zoomPxPerSec}
+                            selected={selectedIdSet.has(clip.id)}
+                            isPrimarySelected={clip.id === selectedClipId}
+                            waveformBars={waveformBars}
+                            lowEffects={lowEffects}
+                            onSelectClip={handleSelectTimelineClip}
+                            onStartDrag={startClipDrag}
+                            onStartTrim={startClipTrim}
+                          />
+                        );
+                      }
+                      return nodes;
+                    })()}
                   </div>
                 );
               })}
@@ -1041,7 +1082,9 @@ const TimelinePanelInner: React.FC<TimelinePanelProps> = ({
               {/* Playhead vertical line (GPU-composited transform) */}
               <div
                 style={{ transform: `translateX(${currentTime * zoomPxPerSec}px)` }}
-                className="absolute left-0 top-[-28px] bottom-0 w-[1.5px] bg-[#f5f3ff] pointer-events-none z-30 will-change-transform shadow-[0_0_8px_rgba(139,92,246,0.65)]"
+                className={`absolute left-0 top-[-28px] bottom-0 w-[1.5px] bg-[#f5f3ff] pointer-events-none z-30 will-change-transform ${
+                  lowEffects ? '' : 'shadow-[0_0_8px_rgba(139,92,246,0.65)]'
+                }`}
               >
                 <div className="w-2.5 h-3 -ml-[4px] bg-[#8b5cf6] border border-[#e9ddff] rounded-b-sm" />
               </div>

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AspectRatio,
   ClipEffects,
@@ -37,8 +37,11 @@ import {
   evictInactiveDecoders,
   getOrCreateAudioElement,
   getOrCreateVideoElement,
+  releaseClipDecoder,
 } from './engine/renderer';
 import { performanceManager } from './engine/performanceManager';
+import { backgroundRenderCache } from './engine/renderCache';
+import { getDimensionsForAspect } from './utils/format';
 import { getProjectDuration } from './engine/exportEngine';
 import { ANIMATION_PRESETS, evaluateTransform, upsertKeyframe } from './engine/keyframes';
 import {
@@ -55,6 +58,7 @@ import {
   saveProjectToFile,
 } from './engine/projectStorage';
 import {
+  clearRenderCacheDirNative,
   getLaunchProjectFile,
   isTauriDesktop,
   pickMediaFilesNative,
@@ -67,16 +71,34 @@ import { MediaPanel } from './components/MediaPanel';
 import { PreviewPanel } from './components/PreviewPanel';
 import { InspectorPanel } from './components/InspectorPanel';
 import { TimelinePanel } from './components/TimelinePanel';
-import { KeyframeDrawer } from './components/KeyframeDrawer';
-import { ExportModal } from './components/ExportModal';
-import { SettingsModal } from './components/SettingsModal';
-import { DesktopKitModal } from './components/DesktopKitModal';
-import { RelinkModal } from './components/RelinkModal';
-import { ProxyManagerModal } from './components/ProxyManagerModal';
-import { FrameExtractorModal } from './components/FrameExtractorModal';
-import { ThumbnailMakerModal } from './components/ThumbnailMakerModal';
 import { CropRect, fitCropRectToAspect } from './components/CropOverlay';
 import { DirectTransformUpdate } from './components/PreviewSelectionOverlay';
+
+// Lazy-load large studio modals & drawers so cold startup stays fast on 2–4 GB Celeron PCs
+const KeyframeDrawer = lazy(() =>
+  import('./components/KeyframeDrawer').then((m) => ({ default: m.KeyframeDrawer }))
+);
+const ExportModal = lazy(() =>
+  import('./components/ExportModal').then((m) => ({ default: m.ExportModal }))
+);
+const SettingsModal = lazy(() =>
+  import('./components/SettingsModal').then((m) => ({ default: m.SettingsModal }))
+);
+const DesktopKitModal = lazy(() =>
+  import('./components/DesktopKitModal').then((m) => ({ default: m.DesktopKitModal }))
+);
+const RelinkModal = lazy(() =>
+  import('./components/RelinkModal').then((m) => ({ default: m.RelinkModal }))
+);
+const ProxyManagerModal = lazy(() =>
+  import('./components/ProxyManagerModal').then((m) => ({ default: m.ProxyManagerModal }))
+);
+const FrameExtractorModal = lazy(() =>
+  import('./components/FrameExtractorModal').then((m) => ({ default: m.FrameExtractorModal }))
+);
+const ThumbnailMakerModal = lazy(() =>
+  import('./components/ThumbnailMakerModal').then((m) => ({ default: m.ThumbnailMakerModal }))
+);
 import {
   buildMediaAssetFromCapturedFrame,
   CapturedFrameItem,
@@ -168,7 +190,7 @@ export default function App() {
   // Modals & notifications
   const [exportOpen, setExportOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [settingsInitialTab, setSettingsInitialTab] = useState<'general' | 'proxy'>('general');
+  const [settingsInitialTab, setSettingsInitialTab] = useState<'general' | 'performance' | 'proxy'>('general');
   const [proxyManagerOpen, setProxyManagerOpen] = useState(false);
   const [proxyQueuePaused, setProxyQueuePaused] = useState(false);
   const [proxyPromptAssetIds, setProxyPromptAssetIds] = useState<string[]>([]);
@@ -222,6 +244,10 @@ export default function App() {
   const masterMuteRef = useRef(masterMuted);
   masterMuteRef.current = masterMuted;
   const toastTimerRef = useRef<number | null>(null);
+  const lastClipSeekAtRef = useRef<Map<string, number>>(new Map());
+  const lastEvictAtRef = useRef<number>(0);
+  const lastActiveSigRef = useRef<string>('');
+  const playbackWaitingRef = useRef<boolean>(false);
 
   // Reusable lookup maps updated only when media or tracks change (never per frame)
   const mediaMapRef = useRef<Map<string, MediaAsset>>(new Map());
@@ -268,6 +294,79 @@ export default function App() {
       );
     });
   }, []);
+
+  // Sync non-destructive background render cache settings
+  useEffect(() => {
+    backgroundRenderCache.setEnabled(project.settings.renderCacheEnabled ?? true);
+    backgroundRenderCache.setCustomMaxMB(project.settings.renderCacheMaxMB ?? null);
+  }, [project.settings.renderCacheEnabled, project.settings.renderCacheMaxMB]);
+
+  // Idle-only background render cache slice — pauses immediately during playback, export, or crop
+  useEffect(() => {
+    if (isPlaying || exportOpen || cropMode || project.settings.renderCacheEnabled === false) {
+      return;
+    }
+    let cancelled = false;
+    let stepOffset = 0;
+    let timeoutId: number | null = null;
+    let idleId: number | null = null;
+    const win = window as Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+
+    const scheduleNext = () => {
+      if (cancelled) return;
+      const runSlice = () => {
+        if (cancelled) return;
+        const proj = projectRef.current;
+        if (proj.clips.length === 0) return;
+        const bucketSec = backgroundRenderCache.getBucketSec();
+        const maxSteps = Math.max(4, Math.round(3 / bucketSec));
+        if (stepOffset > maxSteps) return;
+        const targetTime = playTimeRef.current + stepOffset * bucketSec;
+        stepOffset += 1;
+        const quality = proj.settings.previewQuality ?? 'balanced';
+        const cap = quality === 'performance' ? 360 : quality === 'balanced' ? 480 : 720;
+        const renderRes = Math.min(effectivePreviewRes, cap) as PreviewResolution;
+        const dims = getDimensionsForAspect(proj.settings.aspectRatio, renderRes);
+        backgroundRenderCache.renderFrameIntoCache(
+          proj,
+          targetTime,
+          dims.width,
+          dims.height,
+          mediaCacheRef.current,
+          chromaMaxDim
+        );
+        if (!cancelled && stepOffset <= maxSteps) {
+          scheduleNext();
+        }
+      };
+
+      if (typeof win.requestIdleCallback === 'function') {
+        idleId = win.requestIdleCallback(runSlice, { timeout: 300 });
+      } else {
+        timeoutId = window.setTimeout(runSlice, 220);
+      }
+    };
+
+    timeoutId = window.setTimeout(scheduleNext, 350);
+    return () => {
+      cancelled = true;
+      if (timeoutId !== null) window.clearTimeout(timeoutId);
+      if (idleId !== null && typeof win.cancelIdleCallback === 'function') {
+        win.cancelIdleCallback(idleId);
+      }
+    };
+  }, [
+    isPlaying,
+    exportOpen,
+    cropMode,
+    project,
+    currentTime,
+    effectivePreviewRes,
+    chromaMaxDim,
+  ]);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -759,7 +858,8 @@ export default function App() {
   }, [showToast]);
 
   // Sync active + lookahead HTML5 decoders only (strict LRU eviction enforces RAM budget)
-  const syncMediaElementsAt = useCallback((time: number, playing: boolean) => {
+  // Uses seeking guards + per-clip seek cooldowns so low-end decoders never get stuck in seek storms.
+  const syncMediaElementsAt = useCallback((time: number, playing: boolean, forceSync = false) => {
     const p = projectRef.current;
     const cache = mediaCacheRef.current;
     const mediaMap = mediaMapRef.current;
@@ -768,10 +868,13 @@ export default function App() {
     const budget = performanceManager.getBudget();
     const playbackMode: ProxyPlaybackMode = p.settings.proxy?.playbackMode ?? 'auto';
     const lookahead = budget.lookaheadSec;
+    const now = performance.now();
 
     const protectedVideos = new Set<string>();
     const protectedAudios = new Set<string>();
     const protectedImages = new Set<string>();
+    let activeWaiting = false;
+    let activeSig = '';
 
     const clips = p.clips;
     for (let i = 0; i < clips.length; i++) {
@@ -800,6 +903,7 @@ export default function App() {
 
       if (clip.kind === 'video') protectedVideos.add(clip.id);
       else protectedAudios.add(clip.id);
+      if (isActive) activeSig += clip.id + ',';
 
       const preloadMode = isActive ? 'auto' : 'metadata';
       const el =
@@ -812,14 +916,43 @@ export default function App() {
         const localTime = clamp(time - clip.startTime, 0, clip.duration);
         const targetSource = computeClipSourceTime(clip, localTime);
         const drift = Math.abs(el.currentTime - targetSource);
-        if (!playing || clip.reversed || clip.freezeFrame || drift > 0.25) {
-          try {
-            el.currentTime = targetSource;
-          } catch {
-            // ignore before metadata ready
+        const targetRate = clamp(clip.speed, 0.25, 4);
+
+        if (playing && !clip.reversed && !clip.freezeFrame) {
+          // Track when a forward-playing video decoder is still seeking or buffering
+          if (clip.kind === 'video' && (el.seeking || el.readyState < 2)) {
+            activeWaiting = true;
+          }
+
+          // Only issue corrective seek when NOT already seeking, drift is large, and cooldown elapsed
+          const lastSeek = lastClipSeekAtRef.current.get(clip.id) ?? 0;
+          const needsSeek = forceSync ? drift > 0.08 : drift > 0.45;
+          if (!el.seeking && needsSeek && (forceSync || now - lastSeek >= 400)) {
+            try {
+              el.currentTime = targetSource;
+              lastClipSeekAtRef.current.set(clip.id, now);
+            } catch {
+              // ignore before metadata ready
+            }
+          }
+        } else if (!el.seeking || forceSync) {
+          if (drift > 0.02 || forceSync) {
+            const lastSeek = lastClipSeekAtRef.current.get(clip.id) ?? 0;
+            if (!playing || forceSync || now - lastSeek >= 120) {
+              try {
+                el.currentTime = targetSource;
+                lastClipSeekAtRef.current.set(clip.id, now);
+              } catch {
+                // ignore before metadata ready
+              }
+            }
           }
         }
-        el.playbackRate = clamp(clip.speed, 0.25, 4);
+
+        // Only mutate DOM media setters when values actually differ (prevents main-thread churn)
+        if (Math.abs(el.playbackRate - targetRate) > 0.005) {
+          el.playbackRate = targetRate;
+        }
         const vol = computeClipEffectiveAudioVolume(
           clip,
           track,
@@ -828,11 +961,19 @@ export default function App() {
           masterVolRef.current,
           masterMuteRef.current
         );
-        el.volume = vol;
-        el.muted = vol <= 0.001;
-        if (playing && !clip.reversed && !clip.freezeFrame && el.paused) {
-          el.play().catch(() => undefined);
-        } else if ((!playing || clip.reversed || clip.freezeFrame) && !el.paused) {
+        if (Math.abs(el.volume - vol) > 0.008) {
+          el.volume = vol;
+        }
+        const shouldMute = vol <= 0.001;
+        if (el.muted !== shouldMute) {
+          el.muted = shouldMute;
+        }
+
+        if (playing && !clip.reversed && !clip.freezeFrame) {
+          if (el.paused && !el.seeking && el.readyState >= 1) {
+            el.play().catch(() => undefined);
+          }
+        } else if (!el.paused) {
           el.pause();
         }
       } else if (!el.paused) {
@@ -840,57 +981,83 @@ export default function App() {
       }
     }
 
-    evictInactiveDecoders(
-      cache,
-      protectedVideos,
-      protectedAudios,
-      protectedImages,
-      budget.maxVideos,
-      budget.maxAudios,
-      budget.maxImages
-    );
-    performanceManager.setDecoderCounts(
-      cache.videos.size,
-      cache.audios.size,
-      cache.images.size
-    );
+    playbackWaitingRef.current = activeWaiting;
+
+    // Only run LRU eviction & decoder reporting when active set changes or every ~500ms
+    const sigChanged = activeSig !== lastActiveSigRef.current;
+    if (sigChanged || forceSync || !playing || now - lastEvictAtRef.current >= 500) {
+      lastActiveSigRef.current = activeSig;
+      lastEvictAtRef.current = now;
+      evictInactiveDecoders(
+        cache,
+        protectedVideos,
+        protectedAudios,
+        protectedImages,
+        budget.maxVideos,
+        budget.maxAudios,
+        budget.maxImages
+      );
+      performanceManager.setDecoderCounts(
+        cache.videos.size,
+        cache.audios.size,
+        cache.images.size
+      );
+    }
   }, []);
 
-  // Playback rAF loop — updates playTimeRef at full FPS while throttling React UI re-renders
+  // Playback rAF loop — updates playTimeRef cleanly, holds gently when decoders buffer, throttles React UI sync
   useEffect(() => {
     if (!isPlaying) {
-      syncMediaElementsAt(playTimeRef.current, false);
+      playbackWaitingRef.current = false;
+      syncMediaElementsAt(playTimeRef.current, false, true);
       return;
     }
 
     let rafId = 0;
     let lastTs = performance.now();
     let lastUiSyncTs = 0;
+    let waitStartTs = 0;
+
+    // Initial sync on play start
+    syncMediaElementsAt(playTimeRef.current, true, true);
 
     const step = (now: number) => {
-      const dt = Math.min(0.1, (now - lastTs) / 1000);
+      const dt = Math.min(0.08, Math.max(0, (now - lastTs) / 1000));
       lastTs = now;
       const duration = getProjectDuration(projectRef.current);
       if (duration <= 0.01) {
         setIsPlaying(false);
         return;
       }
-      let nextTime = playTimeRef.current + dt;
+
+      // Hold playhead briefly if an active video decoder is still seeking/buffering (max 1.2s stall guard)
+      let advanceDt = dt;
+      if (playbackWaitingRef.current) {
+        if (waitStartTs === 0) waitStartTs = now;
+        if (now - waitStartTs < 1200) {
+          advanceDt = 0;
+        }
+      } else {
+        waitStartTs = 0;
+      }
+
+      let nextTime = playTimeRef.current + advanceDt;
       if (nextTime >= duration) {
-        nextTime = 0;
         playTimeRef.current = 0;
         setCurrentTime(0);
         setIsPlaying(false);
-        syncMediaElementsAt(0, false);
+        syncMediaElementsAt(0, false, true);
         return;
       }
-      playTimeRef.current = nextTime;
-      syncMediaElementsAt(nextTime, true);
+      if (advanceDt > 0) {
+        playTimeRef.current = nextTime;
+      }
+      syncMediaElementsAt(playTimeRef.current, true, false);
 
       const uiSyncMs = performanceManager.getBudget().uiSyncMs;
-      if (now - lastUiSyncTs >= uiSyncMs) {
+      if (advanceDt > 0 && now - lastUiSyncTs >= uiSyncMs) {
         lastUiSyncTs = now;
-        setCurrentTime(nextTime);
+        setCurrentTime(playTimeRef.current);
       }
       rafId = requestAnimationFrame(step);
     };
@@ -905,7 +1072,7 @@ export default function App() {
       const safe = Math.max(0, time);
       playTimeRef.current = safe;
       setCurrentTime(safe);
-      syncMediaElementsAt(safe, isPlayingRef.current);
+      syncMediaElementsAt(safe, isPlayingRef.current, true);
     },
     [syncMediaElementsAt]
   );
@@ -1658,6 +1825,13 @@ export default function App() {
       selectedClipIds.length > 0 ? selectedClipIds : selectedClipId ? [selectedClipId] : [];
     if (idsToDelete.length === 0) return;
     const removeSet = new Set(idsToDelete);
+    // Immediately release video/audio decoders owned by deleted clips to reclaim RAM
+    const cache = mediaCacheRef.current;
+    for (let i = 0; i < idsToDelete.length; i++) {
+      releaseClipDecoder(cache, idsToDelete[i]);
+      lastClipSeekAtRef.current.delete(idsToDelete[i]);
+    }
+    backgroundRenderCache.invalidateClips(idsToDelete);
     commitChange((prev) => ({
       ...prev,
       clips: prev.clips.filter((c) => !removeSet.has(c.id)),
@@ -1778,6 +1952,7 @@ export default function App() {
   const handleDirectTransformUpdate = useCallback(
     (updates: DirectTransformUpdate[]) => {
       if (updates.length === 0) return;
+      backgroundRenderCache.invalidateClips(updates.map((u) => u.clipId));
       const map = new Map<string, DirectTransformUpdate>();
       for (const u of updates) map.set(u.clipId, u);
       const tNow = playTimeRef.current;
@@ -1931,6 +2106,7 @@ export default function App() {
 
   const handleUpdateClip = useCallback(
     (clipId: string, updater: (clip: TimelineClip) => TimelineClip, recordHistory = false) => {
+      backgroundRenderCache.invalidateClips([clipId]);
       commitChange(
         (prev) => ({
           ...prev,
@@ -2374,11 +2550,15 @@ export default function App() {
       revokeObjectUrlSafe(m.proxy?.objectUrl);
     });
     currentProjectPathRef.current = null;
+    lastClipSeekAtRef.current.clear();
+    lastActiveSigRef.current = '';
+    backgroundRenderCache.clear();
     setProxyPromptAssetIds([]);
     setProject(createDefaultProject());
     setHistoryPast([]);
     setHistoryFuture([]);
     setSelectedClipId(null);
+    setSelectedClipIds([]);
     setCurrentTime(0);
     setUnsaved(false);
     if (isTauriDesktop()) {
@@ -2387,6 +2567,70 @@ export default function App() {
       clearAutosave();
     }
     showToast('Started a new project');
+  }, [showToast]);
+
+  // Stable TopBar callbacks so React.memo prevents TopBar re-renders during playback
+  const handleRenameProject = useCallback(
+    (name: string) => commitChange((prev) => ({ ...prev, name })),
+    [commitChange]
+  );
+  const handleOpenProjectStable = useCallback(() => {
+    void handleOpenProjectClick();
+  }, [handleOpenProjectClick]);
+  const handleSaveProjectStable = useCallback(() => {
+    void handleSaveProject();
+  }, [handleSaveProject]);
+  const handleOpenExportStable = useCallback(() => {
+    setIsPlaying(false);
+    setExportOpen(true);
+  }, []);
+  const handleOpenSettingsStable = useCallback(() => {
+    setSettingsInitialTab('general');
+    setSettingsOpen(true);
+  }, []);
+  const handleOpenDesktopKitStable = useCallback(() => setDesktopKitOpen(true), []);
+  const handleOpenProxyManagerStable = useCallback(() => setProxyManagerOpen(true), []);
+  const handleOpenSelectedFrameExtractor = useCallback(() => {
+    const active = selectedClipId
+      ? projectRef.current.clips.find((c) => c.id === selectedClipId)?.mediaId ?? null
+      : null;
+    handleOpenFrameExtractor(active);
+  }, [handleOpenFrameExtractor, selectedClipId]);
+  const handleOpenBlankThumbnailMaker = useCallback(
+    () => handleOpenThumbnailMaker(null),
+    [handleOpenThumbnailMaker]
+  );
+  const handleChangePerformanceMode = useCallback(
+    (mode: PerformanceMode) => {
+      const budget = performanceManager.setMode(mode);
+      commitChange(
+        (prev) => ({
+          ...prev,
+          settings: {
+            ...prev.settings,
+            performanceMode: mode,
+            maxThumbCache: budget.maxThumbCache,
+            previewResolution:
+              mode === 'auto' ? prev.settings.previewResolution : budget.defaultPreviewRes,
+          },
+        }),
+        false
+      );
+      showToast(
+        mode === 'auto'
+          ? `Performance Mode: Auto (${budget.label})`
+          : `Performance Mode: ${budget.label}`
+      );
+    },
+    [commitChange, showToast]
+  );
+
+  const handleClearRenderCache = useCallback(async () => {
+    const freedMem = backgroundRenderCache.clear();
+    const freedDisk = await clearRenderCacheDirNative();
+    const totalMB = ((freedMem + freedDisk) / (1024 * 1024)).toFixed(1);
+    showToast(freedMem + freedDisk > 0 ? `Cleared ${totalMB} MB of render cache` : 'Render cache cleared');
+    return freedMem + freedDisk;
   }, [showToast]);
 
   // Global keyboard shortcuts
@@ -2614,49 +2858,23 @@ export default function App() {
       {/* Top Navigation */}
       <TopBar
         projectName={project.name}
-        onRenameProject={(name) => commitChange((prev) => ({ ...prev, name }))}
+        onRenameProject={handleRenameProject}
         canUndo={historyPast.length > 0}
         canRedo={historyFuture.length > 0}
         onUndo={handleUndo}
         onRedo={handleRedo}
         onNewProject={handleNewProject}
-        onOpenProject={() => void handleOpenProjectClick()}
-        onSaveProject={() => void handleSaveProject()}
-        onOpenExport={() => {
-          setIsPlaying(false);
-          setExportOpen(true);
-        }}
-        onOpenSettings={() => {
-          setSettingsInitialTab('general');
-          setSettingsOpen(true);
-        }}
-        onOpenDesktopKit={() => setDesktopKitOpen(true)}
-        onOpenProxyManager={() => setProxyManagerOpen(true)}
-        onOpenFrameExtractor={() => handleOpenFrameExtractor(selectedClip?.mediaId ?? null)}
-        onOpenThumbnailMaker={() => handleOpenThumbnailMaker(null)}
+        onOpenProject={handleOpenProjectStable}
+        onSaveProject={handleSaveProjectStable}
+        onOpenExport={handleOpenExportStable}
+        onOpenSettings={handleOpenSettingsStable}
+        onOpenDesktopKit={handleOpenDesktopKitStable}
+        onOpenProxyManager={handleOpenProxyManagerStable}
+        onOpenFrameExtractor={handleOpenSelectedFrameExtractor}
+        onOpenThumbnailMaker={handleOpenBlankThumbnailMaker}
         proxyGeneratingPct={proxyGeneratingPct}
         performanceMode={project.settings.performanceMode ?? 'auto'}
-        onChangePerformanceMode={(mode: PerformanceMode) => {
-          const budget = performanceManager.setMode(mode);
-          commitChange(
-            (prev) => ({
-              ...prev,
-              settings: {
-                ...prev.settings,
-                performanceMode: mode,
-                maxThumbCache: budget.maxThumbCache,
-                previewResolution:
-                  mode === 'auto' ? prev.settings.previewResolution : budget.defaultPreviewRes,
-              },
-            }),
-            false
-          );
-          showToast(
-            mode === 'auto'
-              ? `Performance Mode: Auto (${budget.label})`
-              : `Performance Mode: ${budget.label}`
-          );
-        }}
+        onChangePerformanceMode={handleChangePerformanceMode}
         unsaved={unsaved}
       />
 
@@ -2749,23 +2967,31 @@ export default function App() {
 
       {/* Main Workspace: Keyframe Studio | Full-Focus Live Crop Studio | Main Editor */}
       {keyframeDrawerOpen && selectedClip ? (
-        <KeyframeDrawer
-          clip={selectedClip}
-          currentTime={currentTime}
-          thumbnailUrl={
-            selectedClip.mediaId
-              ? project.media.find((m) => m.id === selectedClip.mediaId)?.thumbnailUrl
-              : undefined
+        <Suspense
+          fallback={
+            <div className="flex-1 flex items-center justify-center bg-[#0e0d16] text-[12px] text-[#9e96c2]">
+              Loading Keyframe Studio…
+            </div>
           }
-          isPlaying={isPlaying}
-          onTogglePlay={handleTogglePlay}
-          onStepFrame={handleStepFrame}
-          onSeek={handleSeek}
-          onUpdateClip={handleUpdateClip}
-          onBeginHistoryBatch={beginHistoryBatch}
-          onApplyPreset={handleApplyAnimationPreset}
-          onClose={() => setKeyframeDrawerOpen(false)}
-        />
+        >
+          <KeyframeDrawer
+            clip={selectedClip}
+            currentTime={currentTime}
+            thumbnailUrl={
+              selectedClip.mediaId
+                ? project.media.find((m) => m.id === selectedClip.mediaId)?.thumbnailUrl
+                : undefined
+            }
+            isPlaying={isPlaying}
+            onTogglePlay={handleTogglePlay}
+            onStepFrame={handleStepFrame}
+            onSeek={handleSeek}
+            onUpdateClip={handleUpdateClip}
+            onBeginHistoryBatch={beginHistoryBatch}
+            onApplyPreset={handleApplyAnimationPreset}
+            onClose={() => setKeyframeDrawerOpen(false)}
+          />
+        </Suspense>
       ) : (
         <>
           {/* Upper Studio Workspace (or Full-Focus Live Crop Studio) */}
@@ -2935,6 +3161,7 @@ export default function App() {
               currentTime={currentTime}
               playTimeRef={playTimeRef}
               effectivePreviewRes={effectivePreviewRes}
+              previewQuality={project.settings.previewQuality ?? 'balanced'}
               chromaMaxDim={chromaMaxDim}
               totalDuration={totalDuration}
               isPlaying={isPlaying}
@@ -3197,7 +3424,8 @@ export default function App() {
         </>
       )}
 
-      {/* Modals */}
+      {/* Modals (lazy-loaded on demand to minimize startup time & RAM) */}
+      <Suspense fallback={null}>
       {exportOpen && (
         <ExportModal
           project={project}
@@ -3226,6 +3454,9 @@ export default function App() {
           onUpdate={(patch: Partial<EditorSettings>) =>
             commitChange((prev) => ({ ...prev, settings: { ...prev.settings, ...patch } }), false)
           }
+          onChangePerformanceMode={handleChangePerformanceMode}
+          onClearRenderCache={handleClearRenderCache}
+          onClearUnusedProxies={handleClearUnusedProxies}
           onClearAutosave={() => {
             if (isTauriDesktop()) {
               void clearAutosaveDesktop();
@@ -3307,6 +3538,7 @@ export default function App() {
           onClose={() => setThumbnailMakerOpen(false)}
         />
       )}
+      </Suspense>
 
       {/* Brief non-blocking feedback toast */}
       {toast && (

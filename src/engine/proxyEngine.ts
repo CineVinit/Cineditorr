@@ -244,7 +244,10 @@ export async function generateProxyVideo(
 
   const cleanupAll = () => {
     video.pause();
-    video.src = '';
+    video.removeAttribute('src');
+    video.load();
+    canvas.width = 0;
+    canvas.height = 0;
     stream.getTracks().forEach((t) => t.stop());
     if (audioCtx) audioCtx.close().catch(() => undefined);
   };

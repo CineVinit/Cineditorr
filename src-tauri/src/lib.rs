@@ -524,12 +524,105 @@ fn probe_media_ffprobe(path: String) -> Result<MediaProbeResult, String> {
     })
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HwAccelReport {
+    ffmpeg_available: bool,
+    hwaccels: Vec<String>,
+    hw_decoders: Vec<String>,
+    hw_encoders: Vec<String>,
+}
+
+fn run_ffmpeg_list(args: &[&str]) -> Option<String> {
+    let out = Command::new("ffmpeg").args(args).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+#[tauri::command]
+fn detect_hw_accel() -> HwAccelReport {
+    let Some(hw_out) = run_ffmpeg_list(&["-hide_banner", "-hwaccels"]) else {
+        return HwAccelReport {
+            ffmpeg_available: false,
+            hwaccels: vec![],
+            hw_decoders: vec![],
+            hw_encoders: vec![],
+        };
+    };
+
+    let hwaccels: Vec<String> = hw_out
+        .lines()
+        .skip(1)
+        .map(|l| l.trim().to_ascii_lowercase())
+        .filter(|l| !l.is_empty() && !l.starts_with("hardware"))
+        .collect();
+
+    let mut hw_decoders = Vec::new();
+    if let Some(dec_out) = run_ffmpeg_list(&["-hide_banner", "-decoders"]) {
+        for line in dec_out.lines() {
+            let trimmed = line.trim();
+            if trimmed.contains("_qsv") || trimmed.contains("_cuvid") || trimmed.contains("_d3d11") {
+                if let Some(name) = trimmed.split_whitespace().nth(1) {
+                    hw_decoders.push(name.to_string());
+                }
+            }
+        }
+    }
+
+    let mut hw_encoders = Vec::new();
+    if let Some(enc_out) = run_ffmpeg_list(&["-hide_banner", "-encoders"]) {
+        for line in enc_out.lines() {
+            let trimmed = line.trim();
+            if trimmed.contains("_qsv")
+                || trimmed.contains("_mf")
+                || trimmed.contains("_nvenc")
+                || trimmed.contains("_amf")
+            {
+                if let Some(name) = trimmed.split_whitespace().nth(1) {
+                    hw_encoders.push(name.to_string());
+                }
+            }
+        }
+    }
+
+    HwAccelReport {
+        ffmpeg_available: true,
+        hwaccels,
+        hw_decoders,
+        hw_encoders,
+    }
+}
+
+#[tauri::command]
+fn clear_render_cache_dir(app: AppHandle) -> Result<u64, String> {
+    let dir = app_data_root(&app)?.join("render_cache");
+    if !dir.exists() {
+        return Ok(0);
+    }
+    let mut freed = 0u64;
+    if let Ok(entries) = fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file() {
+                if let Ok(meta) = fs::metadata(&path) {
+                    freed = freed.saturating_add(meta.len());
+                }
+                let _ = fs::remove_file(&path);
+            }
+        }
+    }
+    Ok(freed)
+}
+
 #[tauri::command]
 fn generate_proxy_ffmpeg(
     app: AppHandle,
     input_path: String,
     output_name: String,
     target_height: u32,
+    hw_accel_mode: Option<String>,
 ) -> Result<String, String> {
     let input = PathBuf::from(&input_path);
     if !input.exists() || !input.is_file() {
@@ -540,12 +633,64 @@ fn generate_proxy_ffmpeg(
     }
     let safe_name = sanitize_single_filename(&output_name)?;
     let out_path = proxy_cache_root(&app)?.join(&safe_name);
+    let tmp_path = proxy_cache_root(&app)?.join(format!(".{safe_name}.tmp.webm"));
     let clamped_h = target_height.clamp(144, 720);
     let scale_filter = format!("scale=-2:{clamped_h}");
 
-    // Low-end friendly encoding preset (max 2 threads so Celeron stays responsive)
+    let mode = hw_accel_mode.unwrap_or_else(|| "auto".into()).to_ascii_lowercase();
+
+    // Attempt Intel Quick Sync / Media Foundation ONLY when requested and actually detected
+    if mode == "auto" || mode == "hardware" {
+        let caps = detect_hw_accel();
+        if caps.ffmpeg_available && caps.hw_encoders.iter().any(|e| e == "h264_qsv" || e == "h264_mf") {
+            let hw_encoder = if caps.hw_encoders.iter().any(|e| e == "h264_qsv") {
+                "h264_qsv"
+            } else {
+                "h264_mf"
+            };
+            let hw_out_path = out_path.with_extension("mp4");
+            let hw_tmp = proxy_cache_root(&app)?.join(format!(".{safe_name}.hw.tmp.mp4"));
+            if let Ok(st) = Command::new("ffmpeg")
+                .args(["-y", "-nostdin", "-loglevel", "error", "-i"])
+                .arg(&input)
+                .args([
+                    "-threads",
+                    "2",
+                    "-vf",
+                    &scale_filter,
+                    "-c:v",
+                    hw_encoder,
+                    "-b:v",
+                    "650k",
+                    "-max_muxing_queue_size",
+                    "256",
+                    "-c:a",
+                    "aac",
+                    "-b:a",
+                    "64k",
+                ])
+                .arg(&hw_tmp)
+                .status()
+            {
+                if st.success() {
+                    if hw_out_path.exists() {
+                        let _ = fs::remove_file(&hw_out_path);
+                    }
+                    if fs::rename(&hw_tmp, &hw_out_path).is_ok() {
+                        let scope = app.asset_protocol_scope();
+                        let _ = scope.allow_file(&hw_out_path);
+                        return Ok(hw_out_path.to_string_lossy().into_owned());
+                    }
+                } else {
+                    let _ = fs::remove_file(&hw_tmp);
+                }
+            }
+        }
+    }
+
+    // Reliable low-end software fallback (max 2 threads, bounded mux queue, atomic rename)
     let status = Command::new("ffmpeg")
-        .args(["-y", "-i"])
+        .args(["-y", "-nostdin", "-loglevel", "error", "-i"])
         .arg(&input)
         .args([
             "-threads",
@@ -560,18 +705,29 @@ fn generate_proxy_ffmpeg(
             "realtime",
             "-cpu-used",
             "8",
+            "-max_muxing_queue_size",
+            "256",
             "-c:a",
             "libvorbis",
             "-b:a",
             "64k",
         ])
-        .arg(&out_path)
+        .arg(&tmp_path)
         .status()
         .map_err(|e| format!("ffmpeg not available: {e}"))?;
 
     if !status.success() {
+        let _ = fs::remove_file(&tmp_path);
         return Err("ffmpeg proxy generation failed.".into());
     }
+    if out_path.exists() {
+        let _ = fs::remove_file(&out_path);
+    }
+    fs::rename(&tmp_path, &out_path).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        format!("Failed to finalize proxy file: {e}")
+    })?;
+
     let scope = app.asset_protocol_scope();
     let _ = scope.allow_file(&out_path);
     Ok(out_path.to_string_lossy().to_string())
@@ -623,7 +779,7 @@ fn extract_frame_ffmpeg(
 
     let mut cmd = Command::new("ffmpeg");
     // Input-side -ss performs fast keyframe-accelerated seek without decoding the whole file
-    cmd.args(["-y", "-ss", &safe_ts, "-i"])
+    cmd.args(["-y", "-nostdin", "-loglevel", "error", "-ss", &safe_ts, "-i"])
         .arg(&input)
         .args(["-threads", "2", "-frames:v", "1"]);
 
@@ -745,6 +901,8 @@ pub fn run() {
             list_proxy_cache,
             delete_proxy_file,
             probe_media_ffprobe,
+            detect_hw_accel,
+            clear_render_cache_dir,
             generate_proxy_ffmpeg,
             extract_frame_ffmpeg,
             save_binary_file,

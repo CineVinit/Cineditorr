@@ -597,7 +597,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-[3px] flex items-center justify-center p-4">
+    <div className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4">
       <div className="w-full max-w-[920px] rounded-xl bg-[#13121e] border border-[#2b2742] shadow-2xl overflow-hidden flex flex-col max-h-[90vh] relative">
         <button
           onClick={() => {

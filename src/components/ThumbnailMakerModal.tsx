@@ -632,7 +632,7 @@ export const ThumbnailMakerModal: React.FC<ThumbnailMakerModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/85 backdrop-blur-[3px] flex items-center justify-center p-2.5">
+    <div className="fixed inset-0 z-50 bg-black/85 flex items-center justify-center p-2.5">
       <div className="w-full max-w-[1380px] h-[94vh] rounded-xl bg-[#12111d] border border-[#2b2742] shadow-2xl flex flex-col overflow-hidden">
         {/* Hidden file inputs */}
         <input

@@ -75,6 +75,22 @@ export function disposeMediaElementCache(cache: MediaElementCache): void {
   clearCornerMaskCache();
 }
 
+/** Immediately frees video/audio decoders owned by a deleted clip so RAM returns right away. */
+export function releaseClipDecoder(cache: MediaElementCache, clipId: string): void {
+  const v = cache.videos.get(clipId);
+  if (v) {
+    releaseVideoElement(v);
+    cache.videos.delete(clipId);
+    cache.videoLastUsed.delete(clipId);
+  }
+  const a = cache.audios.get(clipId);
+  if (a) {
+    releaseAudioElement(a);
+    cache.audios.delete(clipId);
+    cache.audioLastUsed.delete(clipId);
+  }
+}
+
 /**
  * Strict LRU eviction keeping active decoders resident while releasing inactive
  * media elements once the hardware tier budget is exceeded.
@@ -137,6 +153,10 @@ export function evictInactiveDecoders(
     let over = cache.images.size - maxImages;
     for (let i = 0; i < candidates.length && over > 0; i++) {
       const id = candidates[i][0];
+      const img = cache.images.get(id);
+      if (img) {
+        img.src = '';
+      }
       cache.images.delete(id);
       cache.imageLastUsed.delete(id);
       over--;
@@ -312,6 +332,7 @@ function applyChromaKeyToSource(
   const outerSq = outerDist * outerDist;
   const invSoft = 1 / softDist;
 
+  const softEnabled = softness > 0.1;
   for (let i = 0; i < d.length; i += 4) {
     const dr = d[i] - key.r;
     const dg = d[i + 1] - key.g;
@@ -319,7 +340,7 @@ function applyChromaKeyToSource(
     const distSq = dr * dr + dg * dg + db * db;
     if (distSq <= tolSq) {
       d[i + 3] = 0;
-    } else if (distSq < outerSq) {
+    } else if (softEnabled && distSq < outerSq) {
       const alphaFactor = (Math.sqrt(distSq) - tolDist) * invSoft;
       d[i + 3] = (d[i + 3] * alphaFactor) | 0;
     }
@@ -334,14 +355,20 @@ function buildFilterString(
 ): string {
   const brightness = clamp(evalT.brightness + evalT.exposure * 0.7, 10, 300);
   const contrast = clamp(evalT.contrast + evalT.sharpen * 0.35, 20, 300);
-  const parts: string[] = [];
-  if (Math.abs(brightness - 100) > 0.2) parts.push(`brightness(${brightness.toFixed(1)}%)`);
-  if (Math.abs(contrast - 100) > 0.2) parts.push(`contrast(${contrast.toFixed(1)}%)`);
-  if (Math.abs(evalT.saturation - 100) > 0.2) parts.push(`saturate(${evalT.saturation.toFixed(1)}%)`);
-  if (evalT.grayscale > 0.2) parts.push(`grayscale(${evalT.grayscale.toFixed(1)}%)`);
   const blur = evalT.blur + extraBlurPx;
-  if (blur > 0.05) parts.push(`blur(${blur.toFixed(1)}px)`);
-  return parts.length > 0 ? parts.join(' ') : 'none';
+  const hasBrightness = Math.abs(brightness - 100) > 0.2;
+  const hasContrast = Math.abs(contrast - 100) > 0.2;
+  const hasSat = Math.abs(evalT.saturation - 100) > 0.2;
+  const hasGray = evalT.grayscale > 0.2;
+  const hasBlur = blur > 0.05;
+  if (!hasBrightness && !hasContrast && !hasSat && !hasGray && !hasBlur) return 'none';
+  let out = '';
+  if (hasBrightness) out += `brightness(${brightness.toFixed(1)}%) `;
+  if (hasContrast) out += `contrast(${contrast.toFixed(1)}%) `;
+  if (hasSat) out += `saturate(${evalT.saturation.toFixed(1)}%) `;
+  if (hasGray) out += `grayscale(${evalT.grayscale.toFixed(1)}%) `;
+  if (hasBlur) out += `blur(${blur.toFixed(1)}px)`;
+  return out.trim();
 }
 
 export interface RenderOptions {
@@ -456,19 +483,27 @@ export function renderFrame(
   for (let ti = 0; ti < renderOrder.length; ti++) {
     const track = renderOrder[ti];
     if (!track.visible || track.kind === 'audio') continue;
-    const activeClips: TimelineClip[] = [];
+    let firstClip: TimelineClip | null = null;
+    let activeClips: TimelineClip[] | null = null;
     for (let ci = 0; ci < clips.length; ci++) {
       const c = clips[ci];
       if (c.trackId === track.id && time >= c.startTime && time <= c.startTime + c.duration) {
-        activeClips.push(c);
+        if (firstClip === null) {
+          firstClip = c;
+        } else {
+          if (activeClips === null) activeClips = [firstClip];
+          activeClips.push(c);
+        }
       }
     }
-    if (activeClips.length === 0) continue;
-    if (activeClips.length > 1) {
+    if (firstClip === null) continue;
+    if (activeClips !== null) {
       activeClips.sort((a, b) => a.startTime - b.startTime);
     }
 
-    for (const clip of activeClips) {
+    const clipCount = activeClips ? activeClips.length : 1;
+    for (let ai = 0; ai < clipCount; ai++) {
+      const clip = activeClips ? activeClips[ai] : firstClip;
       const localTime = clamp(time - clip.startTime, 0, clip.duration);
 
       if (clip.kind === 'text') {

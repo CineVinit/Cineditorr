@@ -474,7 +474,7 @@ export const FrameExtractorModal: React.FC<FrameExtractorModalProps> = ({
   }, [onClose, performExtract, stepFrame, togglePlay]);
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-[3px] flex items-center justify-center p-3">
+    <div className="fixed inset-0 z-50 bg-black/85 flex items-center justify-center p-3">
       <div className="w-full max-w-[1140px] h-[90vh] max-h-[820px] rounded-xl bg-[#12111d] border border-[#2b2742] shadow-2xl flex flex-col overflow-hidden">
         <input
           ref={fileInputRef}

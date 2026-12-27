@@ -24,9 +24,19 @@ export function detectMediaKind(file: File): MediaKind | null {
   return null;
 }
 
+function getMaxWaveformDecodeBytes(): number {
+  const mem =
+    typeof navigator !== 'undefined'
+      ? (navigator as Navigator & { deviceMemory?: number }).deviceMemory
+      : undefined;
+  if (typeof mem === 'number' && mem <= 2) return 24 * 1024 * 1024;
+  if (typeof mem === 'number' && mem <= 4) return 40 * 1024 * 1024;
+  return 65 * 1024 * 1024;
+}
+
 async function computeWaveform(file: File, sampleCount: number): Promise<number[]> {
-  // Keep decoding memory-safe for low-RAM machines (skip decoding huge raw video files > 65 MB).
-  if (file.size > 65 * 1024 * 1024) {
+  // Keep decoding memory-safe for low-RAM machines (avoid reading huge raw video files into RAM).
+  if (file.size > getMaxWaveformDecodeBytes()) {
     return [];
   }
   let ctx: AudioContext | null = null;
@@ -35,7 +45,8 @@ async function computeWaveform(file: File, sampleCount: number): Promise<number[
     if (!AudioCtx) return [];
     const arrayBuffer = await file.arrayBuffer();
     ctx = new AudioCtx();
-    const audioBuffer = await ctx.decodeAudioData(arrayBuffer.slice(0));
+    // Pass arrayBuffer directly instead of slicing a second full copy in RAM
+    const audioBuffer = await ctx.decodeAudioData(arrayBuffer);
     const channelData = audioBuffer.getChannelData(0);
     const blockSize = Math.max(1, Math.floor(channelData.length / sampleCount));
     const peaks: number[] = [];
@@ -81,7 +92,9 @@ function captureVideoMetadata(objectUrl: string): Promise<{
       video.onloadedmetadata = null;
       video.onseeked = null;
       video.onerror = null;
-      video.src = '';
+      video.pause();
+      video.removeAttribute('src');
+      video.load();
     };
 
     const timeout = window.setTimeout(() => {
@@ -124,6 +137,8 @@ function captureVideoMetadata(objectUrl: string): Promise<{
             ctx.drawImage(video, 0, 0, thumbW, thumbH);
             thumbnailUrl = canvas.toDataURL('image/jpeg', 0.72);
           }
+          canvas.width = 0;
+          canvas.height = 0;
         } catch {
           thumbnailUrl = undefined;
         }
@@ -166,12 +181,18 @@ function captureImageMetadata(objectUrl: string): Promise<{
           ctx.drawImage(img, 0, 0, thumbW, thumbH);
           thumbnailUrl = canvas.toDataURL('image/jpeg', 0.75);
         }
+        canvas.width = 0;
+        canvas.height = 0;
       } catch {
         thumbnailUrl = undefined;
       }
+      img.src = '';
       resolve({ width, height, thumbnailUrl });
     };
-    img.onerror = () => reject(new Error('Could not decode this image file.'));
+    img.onerror = () => {
+      img.src = '';
+      reject(new Error('Could not decode this image file.'));
+    };
     img.src = objectUrl;
   });
 }
@@ -181,19 +202,26 @@ function captureAudioDuration(objectUrl: string): Promise<number> {
     const audio = document.createElement('audio');
     audio.preload = 'metadata';
     audio.src = objectUrl;
+    const cleanupAudio = () => {
+      audio.onloadedmetadata = null;
+      audio.onerror = null;
+      audio.pause();
+      audio.removeAttribute('src');
+      audio.load();
+    };
     const timeout = window.setTimeout(() => {
-      audio.src = '';
+      cleanupAudio();
       reject(new Error('Timed out reading audio file.'));
     }, 8000);
     audio.onloadedmetadata = () => {
       window.clearTimeout(timeout);
       const duration = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : 5;
-      audio.src = '';
+      cleanupAudio();
       resolve(duration);
     };
     audio.onerror = () => {
       window.clearTimeout(timeout);
-      audio.src = '';
+      cleanupAudio();
       reject(new Error('Could not decode this audio file. Try MP3, WAV, OGG, or M4A.'));
     };
   });

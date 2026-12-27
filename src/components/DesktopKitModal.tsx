@@ -38,7 +38,7 @@ export const DesktopKitModal: React.FC<DesktopKitModalProps> = ({ onClose }) => 
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-[2px] flex items-center justify-center p-4">
+    <div className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4">
       <div className="w-full max-w-5xl h-[84vh] rounded-lg bg-[#141820] border border-[#272e3c] shadow-2xl flex flex-col overflow-hidden">
         {/* Header */}
         <div className="px-5 py-3.5 border-b border-[#232936] flex items-center justify-between gap-4 shrink-0">

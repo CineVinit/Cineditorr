@@ -14,6 +14,8 @@ export interface PerformanceBudget {
   maxThumbCache: number;
   chromaMaxDim: number;
   lookaheadSec: number;
+  waveformBars: number;
+  lowEffects: boolean;
 }
 
 export interface PerformanceSnapshot {
@@ -45,10 +47,12 @@ export const PERFORMANCE_BUDGETS: Record<EffectivePerformanceTier, PerformanceBu
     maxAudios: 2,
     maxImages: 16,
     maxHistory: 20,
-    uiSyncMs: 85, // ~12 Hz React UI sync during playback
+    uiSyncMs: 140, // ~7 Hz React UI sync during playback (canvas still runs at full FPS)
     maxThumbCache: 24,
-    chromaMaxDim: 240,
-    lookaheadSec: 0.6,
+    chromaMaxDim: 200,
+    lookaheadSec: 0.8,
+    waveformBars: 32,
+    lowEffects: true,
   },
   low: {
     tier: 'low',
@@ -58,10 +62,12 @@ export const PERFORMANCE_BUDGETS: Record<EffectivePerformanceTier, PerformanceBu
     maxAudios: 4,
     maxImages: 36,
     maxHistory: 32,
-    uiSyncMs: 66, // ~15 Hz React UI sync during playback
+    uiSyncMs: 100, // ~10 Hz React UI sync during playback
     maxThumbCache: 48,
-    chromaMaxDim: 360,
-    lookaheadSec: 1.0,
+    chromaMaxDim: 320,
+    lookaheadSec: 1.2,
+    waveformBars: 56,
+    lowEffects: true,
   },
   balanced: {
     tier: 'balanced',
@@ -71,10 +77,12 @@ export const PERFORMANCE_BUDGETS: Record<EffectivePerformanceTier, PerformanceBu
     maxAudios: 8,
     maxImages: 80,
     maxHistory: 40,
-    uiSyncMs: 50, // ~20 Hz React UI sync during playback
+    uiSyncMs: 66, // ~15 Hz React UI sync during playback
     maxThumbCache: 90,
     chromaMaxDim: 480,
-    lookaheadSec: 1.4,
+    lookaheadSec: 1.5,
+    waveformBars: 96,
+    lowEffects: false,
   },
 };
 

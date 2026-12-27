@@ -425,6 +425,10 @@ export interface EditorSettings {
   maxThumbCache: number;
   waveformSamples: number;
   performanceMode?: PerformanceMode;
+  hwAccelMode?: 'auto' | 'hardware' | 'software';
+  previewQuality?: 'performance' | 'balanced' | 'quality';
+  renderCacheEnabled?: boolean;
+  renderCacheMaxMB?: number;
   exportConfig?: PersistedExportConfig;
   customResolutionPresets?: CustomResolutionPreset[];
   guides?: GuideSettings;

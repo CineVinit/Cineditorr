@@ -101,7 +101,7 @@ export const ProxyManagerModal: React.FC<ProxyManagerModalProps> = ({
   const detectedMem = (navigator as Navigator & { deviceMemory?: number }).deviceMemory;
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-[3px] flex items-center justify-center p-4">
+    <div className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4">
       <div className="w-full max-w-4xl max-h-[88vh] rounded-xl bg-[#13121e] border border-[#2b2742] shadow-2xl overflow-hidden flex flex-col">
         {/* Header */}
         <div className="px-5 py-3.5 border-b border-[#252238] bg-[#100f1a] flex items-center justify-between gap-3 flex-wrap">

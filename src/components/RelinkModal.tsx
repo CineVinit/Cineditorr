@@ -13,7 +13,7 @@ export const RelinkModal: React.FC<RelinkModalProps> = ({ media, onRelinkFiles, 
   const missing = media.filter((m) => m.missing);
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-[2px] flex items-center justify-center p-4">
+    <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
       <div className="w-full max-w-md max-h-[88vh] flex flex-col rounded-lg bg-[#141820] border border-[#272e3c] shadow-2xl overflow-hidden">
         <div className="shrink-0 px-5 py-3.5 border-b border-[#232936] flex items-center justify-between">
           <h2 className="text-[14px] font-semibold text-white">Relink Local Media</h2>

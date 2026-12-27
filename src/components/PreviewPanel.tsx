@@ -36,6 +36,7 @@ import {
   renderFrame,
 } from '../engine/renderer';
 import { performanceManager } from '../engine/performanceManager';
+import { backgroundRenderCache } from '../engine/renderCache';
 import { CropOverlay, CropRect } from './CropOverlay';
 import { TextGuidesOverlay } from './TextGuidesOverlay';
 import {
@@ -48,6 +49,8 @@ interface PreviewPanelProps {
   currentTime: number;
   playTimeRef: React.MutableRefObject<number>;
   effectivePreviewRes: PreviewResolution;
+  previewQuality?: 'performance' | 'balanced' | 'quality';
+  isScrubbing?: boolean;
   chromaMaxDim: number;
   totalDuration: number;
   isPlaying: boolean;
@@ -100,6 +103,8 @@ const PreviewPanelInner: React.FC<PreviewPanelProps> = ({
   currentTime,
   playTimeRef,
   effectivePreviewRes,
+  previewQuality = 'balanced',
+  isScrubbing = false,
   chromaMaxDim,
   totalDuration,
   isPlaying,
@@ -137,6 +142,7 @@ const PreviewPanelInner: React.FC<PreviewPanelProps> = ({
   mediaCache,
 }) => {
   const [guidesMenuOpen, setGuidesMenuOpen] = useState(false);
+  const [localScrubbing, setLocalScrubbing] = useState(false);
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const panDragRef = useRef<{ startX: number; startY: number; origX: number; origY: number } | null>(null);
@@ -147,9 +153,18 @@ const PreviewPanelInner: React.FC<PreviewPanelProps> = ({
   const anyGuideActive = guides.showSafeArea || guides.showCenterGuides || guides.showGrid;
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const scrubbingActive = isScrubbing || localScrubbing;
+  const tier = performanceManager.getBudget().tier;
+  const qualityCap: PreviewResolution =
+    previewQuality === 'performance' ? 360 : previewQuality === 'balanced' ? 480 : 720;
+  const scrubCap: PreviewResolution = tier === 'balanced' ? 360 : 240;
+  const baseRenderRes = Math.min(effectivePreviewRes, qualityCap) as PreviewResolution;
+  const activeRenderRes = (
+    scrubbingActive && !cropMode ? Math.min(baseRenderRes, scrubCap) : baseRenderRes
+  ) as PreviewResolution;
   const dims = getDimensionsForAspect(
     project.settings.aspectRatio,
-    effectivePreviewRes
+    activeRenderRes
   );
 
   const canCropSelected = Boolean(
@@ -208,6 +223,11 @@ const PreviewPanelInner: React.FC<PreviewPanelProps> = ({
   chromaMaxDimRef.current = chromaMaxDim;
   const isPlayingRef = useRef(isPlaying);
   isPlayingRef.current = isPlaying;
+  const scrubbingActiveRef = useRef(scrubbingActive);
+  scrubbingActiveRef.current = scrubbingActive;
+
+  const ctxRef = useRef<CanvasRenderingContext2D | null>(null);
+  const lastDrawnTimeRef = useRef<number>(-1);
 
   const drawFrameAt = (time: number) => {
     const canvas = canvasRef.current;
@@ -216,10 +236,24 @@ const PreviewPanelInner: React.FC<PreviewPanelProps> = ({
     if (canvas.width !== d.width || canvas.height !== d.height) {
       canvas.width = d.width;
       canvas.height = d.height;
+      ctxRef.current = null;
     }
-    const ctx = canvas.getContext('2d', { alpha: false });
+    let ctx = ctxRef.current;
+    if (!ctx) {
+      ctx = canvas.getContext('2d', { alpha: false });
+      ctxRef.current = ctx;
+    }
     if (!ctx) return 0;
     const t0 = performance.now();
+    // Fast-path: reuse cached composite frame for expensive sections when not cropping or scrubbing
+    if (!cropIdRef.current && !scrubbingActiveRef.current) {
+      const cached = backgroundRenderCache.lookup(projectRef.current, time, d.width, d.height);
+      if (cached) {
+        ctx.drawImage(cached, 0, 0, d.width, d.height);
+        lastDrawnTimeRef.current = time;
+        return performance.now() - t0;
+      }
+    }
     const budget = performanceManager.getBudget();
     const lowPerfPlayback =
       isPlayingRef.current && (budget.tier === 'ultra_low' || budget.tier === 'low');
@@ -230,6 +264,7 @@ const PreviewPanelInner: React.FC<PreviewPanelProps> = ({
       mediaMap: mediaMapRef.current,
       renderTracks: renderTracksRef.current,
     });
+    lastDrawnTimeRef.current = time;
     return performance.now() - t0;
   };
 
@@ -240,22 +275,29 @@ const PreviewPanelInner: React.FC<PreviewPanelProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [project, currentTime, dims.width, dims.height, mediaCache, cropMode, selectedClip, chromaMaxDim, isPlaying]);
 
-  // Direct rAF canvas loop during playback — decoupled from React re-renders with dropped-frame protection
+  // Direct rAF canvas loop during playback — decoupled from React re-renders with real dropped-frame tracking
   useEffect(() => {
     if (!isPlaying) return;
     performanceManager.resetPlaybackStats();
     let rafId = 0;
     let lastDrawTs = 0;
+    lastDrawnTimeRef.current = -1;
     const targetFps = Math.max(15, projectRef.current.settings.fps || 30);
     const minIntervalMs = 1000 / targetFps;
 
     const tick = (now: number) => {
-      if (now - lastDrawTs >= minIntervalMs - 2) {
-        const renderMs = drawFrameAt(playTimeRef.current);
-        performanceManager.recordFrameRender(renderMs, false, targetFps);
+      const elapsed = now - lastDrawTs;
+      const playT = playTimeRef.current;
+      // Only redraw when the target frame interval elapsed and playhead actually advanced
+      if (elapsed >= minIntervalMs - 2) {
+        if (lastDrawTs > 0 && elapsed > minIntervalMs * 1.9) {
+          performanceManager.recordFrameRender(0, true, targetFps);
+        }
+        if (Math.abs(playT - lastDrawnTimeRef.current) > 0.001 || lastDrawTs === 0) {
+          const renderMs = drawFrameAt(playT);
+          performanceManager.recordFrameRender(renderMs, false, targetFps);
+        }
         lastDrawTs = now;
-      } else if (now - lastDrawTs > minIntervalMs * 2) {
-        performanceManager.recordFrameRender(0, true, targetFps);
       }
       rafId = requestAnimationFrame(tick);
     };
@@ -392,7 +434,7 @@ const PreviewPanelInner: React.FC<PreviewPanelProps> = ({
         {hasClips && (
           <div
             onPointerDown={(e) => e.stopPropagation()}
-            className="absolute left-2.5 top-1/2 -translate-y-1/2 z-30 flex flex-col gap-0.5 p-1 rounded-lg bg-[#141322]/90 border border-[#2d2945] shadow-xl backdrop-blur-sm"
+            className="absolute left-2.5 top-1/2 -translate-y-1/2 z-30 flex flex-col gap-0.5 p-1 rounded-lg bg-[#141322]/95 border border-[#2d2945] shadow-xl"
             role="toolbar"
             aria-label="Preview editing tools"
           >
@@ -476,8 +518,8 @@ const PreviewPanelInner: React.FC<PreviewPanelProps> = ({
           {/* Static Safe Area / Center / Grid Guides (DOM/SVG only, never exported) */}
           {!cropMode && anyGuideActive && <TextGuidesOverlay guides={guides} />}
 
-          {/* Direct Preview-to-Timeline Selection & Manipulation Overlay (DOM/SVG only, never exported) */}
-          {!cropMode && hasClips && (
+          {/* Direct Preview-to-Timeline Selection & Manipulation Overlay (hidden during active playback for smooth 60fps & clean monitor) */}
+          {!cropMode && !isPlaying && hasClips && (
             <PreviewSelectionOverlay
               project={project}
               currentTime={currentTime}
@@ -531,6 +573,10 @@ const PreviewPanelInner: React.FC<PreviewPanelProps> = ({
             step={0.02}
             value={Math.min(currentTime, Math.max(0.1, totalDuration))}
             disabled={!hasClips}
+            onPointerDown={() => setLocalScrubbing(true)}
+            onPointerUp={() => setLocalScrubbing(false)}
+            onPointerCancel={() => setLocalScrubbing(false)}
+            onBlur={() => setLocalScrubbing(false)}
             onChange={(e) => onSeek(parseFloat(e.target.value))}
             aria-label="Seek timeline preview"
             className="absolute inset-0 w-full opacity-0 cursor-pointer disabled:cursor-default"
