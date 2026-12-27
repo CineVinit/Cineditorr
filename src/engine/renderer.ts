@@ -19,6 +19,11 @@ import {
   resolveCornerRadiiPx,
   shouldDrawClipBorder,
 } from './cornerMask';
+import {
+  applyShapeMaskClip,
+  computeWarpedClipLocalTime,
+  evaluateClipAnimations,
+} from './clipAnimations';
 
 export interface MediaElementCache {
   videos: Map<string, HTMLVideoElement>;
@@ -45,7 +50,9 @@ export function createMediaElementCache(): MediaElementCache {
 function releaseVideoElement(v: HTMLVideoElement): void {
   try {
     v.pause();
+    v.srcObject = null;
     v.removeAttribute('src');
+    if (v.parentElement) v.remove();
     v.load();
   } catch {
     // ignore cleanup error
@@ -187,6 +194,8 @@ export function getOrCreateVideoElement(
     video.dataset.src = url;
     video.preload = preloadMode;
     video.playsInline = true;
+    video.disablePictureInPicture = true;
+    video.disableRemotePlayback = true;
     video.crossOrigin = 'anonymous';
     if (prevTime > 0) {
       video.addEventListener(
@@ -259,7 +268,11 @@ export function computeClipSourceTime(clip: TimelineClip, localTime: number): nu
   if (clip.freezeFrame) {
     return clamp(clip.sourceStart, 0, Math.max(0, clip.sourceDuration - 0.02));
   }
-  const scaled = safeLocal * clip.speed;
+  const warpedLocal =
+    clip.speedCurve && clip.speedCurve !== 'normal'
+      ? computeWarpedClipLocalTime(clip, safeLocal)
+      : safeLocal;
+  const scaled = warpedLocal * clip.speed;
   if (clip.reversed) {
     const end = Math.min(clip.sourceDuration, clip.sourceStart + clip.duration * clip.speed);
     return clamp(end - scaled, 0, Math.max(0, clip.sourceDuration - 0.02));
@@ -525,57 +538,198 @@ export function renderFrame(
       const cwPct = isCropTarget ? 100 : clamp(evalT.cropWidth, 5, 100 - cxPct);
       const chPct = isCropTarget ? 100 : clamp(evalT.cropHeight, 5, 100 - cyPct);
 
-      // Compute transitions (in / out) — bypassed on crop target for clarity
+      // Compute transitions (in / out) + In/Out/Combo animations — bypassed on crop target for clarity
       let transOpacity = 1;
-      let transScale = 1;
+      let transScaleX = 1;
+      let transScaleY = 1;
       let transOffsetX = 0;
+      let transOffsetY = 0;
+      let transRotDeg = 0;
       let transBlur = 0;
-      let wipeProgress: number | null = null;
+      let wipeRect: [number, number, number, number] | null = null;
+      let irisRadius01: number | null = null;
       let overlayFadeColor: string | null = null;
       let overlayFadeAlpha = 0;
+      let stylizedKind: 'none' | 'glitch' | 'rgbSplit' | 'pixelate' | 'filmBurn' | 'lightLeak' = 'none';
+      let stylizedIntensity = 0;
 
       if (!isCropTarget) {
+        const anim = evaluateClipAnimations(clip, localTime, width, height);
+        transOpacity *= anim.alpha;
+        transOffsetX += anim.offsetX;
+        transOffsetY += anim.offsetY;
+        transScaleX *= anim.scaleX;
+        transScaleY *= anim.scaleY;
+        transRotDeg += anim.rotationDeg;
+        if (!options?.lowPerfPlayback && anim.blurPx > 0.1) {
+          transBlur = Math.max(transBlur, anim.blurPx);
+        }
+        if (anim.wipeIn01 !== null) {
+          wipeRect = [0, 0, width * anim.wipeIn01, height];
+        } else if (anim.wipeOut01 !== null) {
+          wipeRect = [width * (1 - anim.wipeOut01), 0, width * anim.wipeOut01, height];
+        }
+
+        const applyTransition = (
+          type: TimelineClip['transitionIn']['type'],
+          p: number,
+          isExit: boolean
+        ) => {
+          const inv = 1 - p;
+          switch (type) {
+            case 'crossDissolve':
+              transOpacity *= p;
+              break;
+            case 'fadeBlack':
+              overlayFadeColor = '#000000';
+              overlayFadeAlpha = Math.max(overlayFadeAlpha, inv);
+              break;
+            case 'fadeWhite':
+              overlayFadeColor = '#ffffff';
+              overlayFadeAlpha = Math.max(overlayFadeAlpha, inv);
+              break;
+            case 'flash':
+              overlayFadeColor = '#ffffff';
+              overlayFadeAlpha = Math.max(overlayFadeAlpha, Math.pow(inv, 0.65));
+              break;
+            case 'wipeLeft':
+              wipeRect = [0, 0, width * p, height];
+              break;
+            case 'wipeRight':
+              wipeRect = [width * inv, 0, width * p, height];
+              break;
+            case 'wipeUp':
+              wipeRect = [0, height * inv, width, height * p];
+              break;
+            case 'wipeDown':
+              wipeRect = [0, 0, width, height * p];
+              break;
+            case 'slideRight':
+            case 'pushRight':
+              transOffsetX += isExit ? inv * width : -inv * width;
+              break;
+            case 'slideLeft':
+            case 'pushLeft':
+              transOffsetX += isExit ? -inv * width : inv * width;
+              break;
+            case 'slideUp':
+              transOffsetY += isExit ? -inv * height : inv * height;
+              break;
+            case 'slideDown':
+              transOffsetY += isExit ? inv * height : -inv * height;
+              break;
+            case 'whipPan':
+              transOffsetX += (isExit ? -1 : 1) * inv * inv * width * 1.15;
+              if (!options?.lowPerfPlayback) {
+                transBlur = Math.max(transBlur, inv * 10);
+              }
+              transOpacity *= clamp(p * 1.3, 0, 1);
+              break;
+            case 'motionBlur':
+              transOffsetX += (isExit ? 1 : -1) * inv * width * 0.45;
+              if (!options?.lowPerfPlayback) {
+                transBlur = Math.max(transBlur, inv * 14);
+              }
+              transOpacity *= p;
+              break;
+            case 'cameraPush': {
+              const s = isExit ? 1 + inv * 0.85 : 1.45 - 0.45 * p;
+              transScaleX *= s;
+              transScaleY *= s;
+              transOpacity *= clamp(p * 1.25, 0, 1);
+              break;
+            }
+            case 'zoomIn': {
+              const s = isExit ? 1 + inv * 0.45 : 0.6 + 0.4 * p;
+              transScaleX *= s;
+              transScaleY *= s;
+              transOpacity *= p;
+              break;
+            }
+            case 'zoomOut': {
+              const s = isExit ? Math.max(0.1, p) : 1.5 - 0.5 * p;
+              transScaleX *= s;
+              transScaleY *= s;
+              transOpacity *= p;
+              break;
+            }
+            case 'crossZoom': {
+              const s = 1 + inv * 0.7;
+              transScaleX *= s;
+              transScaleY *= s;
+              if (!options?.lowPerfPlayback) {
+                transBlur = Math.max(transBlur, inv * 8);
+              }
+              transOpacity *= p;
+              break;
+            }
+            case 'zoomBlur': {
+              const s = isExit ? 1 + inv * 0.55 : 0.7 + 0.3 * p;
+              transScaleX *= s;
+              transScaleY *= s;
+              if (!options?.lowPerfPlayback) {
+                transBlur = Math.max(transBlur, inv * 16);
+              }
+              transOpacity *= p;
+              break;
+            }
+            case 'spin': {
+              transRotDeg += (isExit ? 1 : -1) * inv * 90;
+              const s = Math.max(0.25, p);
+              transScaleX *= s;
+              transScaleY *= s;
+              transOpacity *= p;
+              break;
+            }
+            case 'blur':
+              if (!options?.lowPerfPlayback) {
+                transBlur = Math.max(transBlur, inv * 12);
+              }
+              transOpacity *= p;
+              break;
+            case 'iris':
+              irisRadius01 = irisRadius01 === null ? p : Math.min(irisRadius01, p);
+              break;
+            case 'glitch':
+              stylizedKind = 'glitch';
+              stylizedIntensity = Math.max(stylizedIntensity, inv);
+              transOffsetX += Math.sin(inv * 47) * inv * width * 0.04;
+              transOpacity *= clamp(p * 1.4, 0, 1);
+              break;
+            case 'rgbSplit':
+              stylizedKind = 'rgbSplit';
+              stylizedIntensity = Math.max(stylizedIntensity, inv);
+              transOpacity *= clamp(p * 1.35, 0, 1);
+              break;
+            case 'pixelate':
+              stylizedKind = 'pixelate';
+              stylizedIntensity = Math.max(stylizedIntensity, inv);
+              transOpacity *= clamp(p * 1.3, 0, 1);
+              break;
+            case 'filmBurn':
+              stylizedKind = 'filmBurn';
+              stylizedIntensity = Math.max(stylizedIntensity, inv);
+              transOpacity *= clamp(p * 1.25, 0, 1);
+              break;
+            case 'lightLeak':
+              stylizedKind = 'lightLeak';
+              stylizedIntensity = Math.max(stylizedIntensity, inv);
+              transOpacity *= clamp(p * 1.25, 0, 1);
+              break;
+            default:
+              break;
+          }
+        };
+
         const tIn = clip.transitionIn;
         if (tIn.type !== 'none' && tIn.duration > 0 && localTime < tIn.duration) {
-          const p = clamp(localTime / tIn.duration, 0, 1);
-          if (tIn.type === 'crossDissolve') transOpacity *= p;
-          else if (tIn.type === 'fadeBlack') {
-            overlayFadeColor = '#000000';
-            overlayFadeAlpha = Math.max(overlayFadeAlpha, 1 - p);
-          } else if (tIn.type === 'fadeWhite') {
-            overlayFadeColor = '#ffffff';
-            overlayFadeAlpha = Math.max(overlayFadeAlpha, 1 - p);
-          } else if (tIn.type === 'wipeLeft') wipeProgress = p;
-          else if (tIn.type === 'slideRight') transOffsetX -= (1 - p) * width;
-          else if (tIn.type === 'zoomIn') {
-            transScale *= 0.65 + 0.35 * p;
-            transOpacity *= p;
-          } else if (tIn.type === 'blur') {
-            transBlur = Math.max(transBlur, (1 - p) * 14);
-            transOpacity *= p;
-          }
+          applyTransition(tIn.type, clamp(localTime / tIn.duration, 0, 1), false);
         }
 
         const rem = clip.duration - localTime;
         const tOut = clip.transitionOut;
         if (tOut.type !== 'none' && tOut.duration > 0 && rem < tOut.duration) {
-          const p = clamp(rem / tOut.duration, 0, 1);
-          if (tOut.type === 'crossDissolve') transOpacity *= p;
-          else if (tOut.type === 'fadeBlack') {
-            overlayFadeColor = '#000000';
-            overlayFadeAlpha = Math.max(overlayFadeAlpha, 1 - p);
-          } else if (tOut.type === 'fadeWhite') {
-            overlayFadeColor = '#ffffff';
-            overlayFadeAlpha = Math.max(overlayFadeAlpha, 1 - p);
-          } else if (tOut.type === 'wipeLeft') wipeProgress = p;
-          else if (tOut.type === 'slideRight') transOffsetX += (1 - p) * width;
-          else if (tOut.type === 'zoomIn') {
-            transScale *= 1 + (1 - p) * 0.4;
-            transOpacity *= p;
-          } else if (tOut.type === 'blur') {
-            transBlur = Math.max(transBlur, (1 - p) * 14);
-            transOpacity *= p;
-          }
+          applyTransition(tOut.type, clamp(rem / tOut.duration, 0, 1), true);
         }
       }
 
@@ -586,30 +740,39 @@ export function renderFrame(
 
       if (effectiveAlpha > 0.002 || isCropTarget) {
         ctx.save();
-        if (wipeProgress !== null) {
+        if (wipeRect !== null) {
           ctx.beginPath();
-          ctx.rect(0, 0, width * wipeProgress, height);
+          ctx.rect(wipeRect[0], wipeRect[1], wipeRect[2], wipeRect[3]);
+          ctx.clip();
+        }
+        if (irisRadius01 !== null) {
+          const maxR = Math.hypot(width, height) * 0.55;
+          ctx.beginPath();
+          ctx.arc(width / 2, height / 2, Math.max(1, maxR * irisRadius01), 0, Math.PI * 2);
           ctx.clip();
         }
 
         const cx = isCropTarget ? width / 2 : width / 2 + (evalT.positionX / 100) * width + transOffsetX;
-        const cy = isCropTarget ? height / 2 : height / 2 + (evalT.positionY / 100) * height;
+        const cy = isCropTarget ? height / 2 : height / 2 + (evalT.positionY / 100) * height + transOffsetY;
         const flipScaleX = clip.transform.flipH ? -1 : 1;
         const flipScaleY = clip.transform.flipV ? -1 : 1;
 
         const pivotX = ((evalT.anchorX - 50) / 100) * width;
         const pivotY = ((evalT.anchorY - 50) / 100) * height;
         ctx.globalAlpha = effectiveAlpha;
+        if (!isCropTarget && clip.blendMode && clip.blendMode !== 'source-over') {
+          ctx.globalCompositeOperation = clip.blendMode;
+        }
         ctx.translate(cx + (isCropTarget ? 0 : pivotX), cy + (isCropTarget ? 0 : pivotY));
-        ctx.rotate((evalT.rotation * Math.PI) / 180);
+        ctx.rotate(((evalT.rotation + transRotDeg) * Math.PI) / 180);
         if (isCropTarget) {
           ctx.scale(flipScaleX, flipScaleY);
         } else {
-          ctx.scale(evalT.scaleX * transScale * flipScaleX, evalT.scaleY * transScale * flipScaleY);
+          ctx.scale(evalT.scaleX * transScaleX * flipScaleX, evalT.scaleY * transScaleY * flipScaleY);
           ctx.translate(-pivotX, -pivotY);
         }
         const filterStr = buildFilterString(evalT, transBlur);
-        if (filterStr !== 'none') {
+        if (filterStr !== 'none' && !options?.lowPerfPlayback) {
           ctx.filter = filterStr;
         }
 
@@ -645,9 +808,11 @@ export function renderFrame(
           const cw = width * (cwPct / 100);
           const ch = height * (chPct / 100);
           const radiiPx = resolveCornerRadiiPx(cw, ch, cornerRadiiPct);
-          if (needsMask) {
+          const hasShapeMask = !isCropTarget && clip.maskType && clip.maskType !== 'none';
+          if (needsMask || hasShapeMask) {
             ctx.save();
-            clipRoundedRect(ctx, -cw / 2, -ch / 2, cw, ch, radiiPx);
+            if (needsMask) clipRoundedRect(ctx, -cw / 2, -ch / 2, cw, ch, radiiPx);
+            if (hasShapeMask) applyShapeMaskClip(ctx, clip.maskType, cw, ch);
           }
           if (clip.colorGradient) {
             const rad = ((clip.colorGradient.angle ?? 135) * Math.PI) / 180;
@@ -662,7 +827,7 @@ export function renderFrame(
             ctx.fillStyle = clip.color || '#1e293b';
           }
           ctx.fillRect(-cw / 2, -ch / 2, cw, ch);
-          if (needsMask) ctx.restore();
+          if (needsMask || hasShapeMask) ctx.restore();
           drawBoxBorder(cw, ch, radiiPx);
         } else if (clip.mediaId) {
           const asset = mediaMap.get(clip.mediaId);
@@ -739,9 +904,11 @@ export function renderFrame(
               // scalingMode === 'fill' stretches to exact dw = width, dh = height
 
               const radiiPx = resolveCornerRadiiPx(dw, dh, cornerRadiiPct);
-              if (needsMask) {
+              const hasShapeMask = !isCropTarget && clip.maskType && clip.maskType !== 'none';
+              if (needsMask || hasShapeMask) {
                 ctx.save();
-                clipRoundedRect(ctx, -dw / 2, -dh / 2, dw, dh, radiiPx);
+                if (needsMask) clipRoundedRect(ctx, -dw / 2, -dh / 2, dw, dh, radiiPx);
+                if (hasShapeMask) applyShapeMaskClip(ctx, clip.maskType, dw, dh);
               }
               if (clip.effects.chromaKeyEnabled) {
                 const keyed = applyChromaKeyToSource(
@@ -765,7 +932,7 @@ export function renderFrame(
               } else {
                 ctx.drawImage(source, drawSx, drawSy, drawSw, drawSh, -dw / 2, -dh / 2, dw, dh);
               }
-              if (needsMask) ctx.restore();
+              if (needsMask || hasShapeMask) ctx.restore();
               drawBoxBorder(dw, dh, radiiPx);
             }
           }
@@ -812,8 +979,336 @@ export function renderFrame(
         ctx.fillRect(0, 0, width, height);
         ctx.restore();
       }
+
+      // Stylized transition overlays (lightweight 2D Canvas passes matching preview & export)
+      if (stylizedKind !== 'none' && stylizedIntensity > 0.02) {
+        ctx.save();
+        if (stylizedKind === 'filmBurn') {
+          const g = ctx.createRadialGradient(
+            width * (0.2 + 0.6 * stylizedIntensity),
+            height * 0.4,
+            width * 0.05,
+            width * 0.5,
+            height * 0.5,
+            Math.max(width, height) * 0.8
+          );
+          g.addColorStop(0, `rgba(255, 220, 120, ${0.85 * stylizedIntensity})`);
+          g.addColorStop(0.45, `rgba(255, 95, 30, ${0.65 * stylizedIntensity})`);
+          g.addColorStop(1, 'rgba(180, 20, 10, 0)');
+          ctx.globalCompositeOperation = 'screen';
+          ctx.fillStyle = g;
+          ctx.fillRect(0, 0, width, height);
+        } else if (stylizedKind === 'lightLeak') {
+          const g = ctx.createLinearGradient(0, 0, width, height);
+          g.addColorStop(0, `rgba(255, 160, 220, ${0.72 * stylizedIntensity})`);
+          g.addColorStop(0.5, `rgba(255, 190, 90, ${0.5 * stylizedIntensity})`);
+          g.addColorStop(1, `rgba(120, 90, 255, ${0.35 * stylizedIntensity})`);
+          ctx.globalCompositeOperation = 'screen';
+          ctx.fillStyle = g;
+          ctx.fillRect(0, 0, width, height);
+        } else if (stylizedKind === 'rgbSplit') {
+          ctx.globalCompositeOperation = 'screen';
+          const shift = Math.max(4, stylizedIntensity * width * 0.035);
+          ctx.fillStyle = `rgba(255, 40, 80, ${0.26 * stylizedIntensity})`;
+          ctx.fillRect(-shift, 0, width, height);
+          ctx.fillStyle = `rgba(40, 220, 255, ${0.26 * stylizedIntensity})`;
+          ctx.fillRect(shift, 0, width, height);
+        } else if (stylizedKind === 'glitch') {
+          const bands = 6;
+          for (let b = 0; b < bands; b++) {
+            const by = ((Math.sin(b * 19.7 + stylizedIntensity * 43) * 0.5 + 0.5) * height) | 0;
+            const bh = Math.max(4, ((height * 0.08 * stylizedIntensity) | 0));
+            const shiftX = Math.sin(b * 31.3 + stylizedIntensity * 71) * width * 0.05;
+            ctx.fillStyle = b % 2 === 0
+              ? `rgba(0, 245, 255, ${0.32 * stylizedIntensity})`
+              : `rgba(255, 0, 128, ${0.28 * stylizedIntensity})`;
+            ctx.fillRect(shiftX, by, width, bh);
+          }
+        } else if (stylizedKind === 'pixelate') {
+          const block = Math.max(8, Math.round(stylizedIntensity * 44));
+          ctx.fillStyle = `rgba(20, 16, 36, ${0.35 * stylizedIntensity})`;
+          for (let y = 0; y < height; y += block) {
+            if (((y / block) | 0) % 2 === 0) {
+              ctx.fillRect(0, y, width, Math.max(2, block * 0.35));
+            }
+          }
+        }
+        ctx.restore();
+      }
     }
   }
 
   ctx.restore();
+}
+
+export interface PassthroughPlan {
+  eligible: boolean;
+  clip: TimelineClip | null;
+  asset: MediaAsset | null;
+  overlayClips: TimelineClip[];
+  hasAnimatedOverlay: boolean;
+  overlaySig: string;
+  cssTransform: string;
+  cssTransformOrigin: string;
+  cssOpacity: number;
+  cssFilter: string;
+  cssBorderRadius: string;
+}
+
+const EMPTY_PASSTHROUGH: PassthroughPlan = {
+  eligible: false,
+  clip: null,
+  asset: null,
+  overlayClips: [],
+  hasAnimatedOverlay: false,
+  overlaySig: '',
+  cssTransform: 'none',
+  cssTransformOrigin: '50% 50%',
+  cssOpacity: 1,
+  cssFilter: 'none',
+  cssBorderRadius: '0px',
+};
+
+function isOverlayClipAnimated(clip: TimelineClip): boolean {
+  if (clip.animIn && clip.animIn.type !== 'none' && clip.animIn.duration > 0) return true;
+  if (clip.animOut && clip.animOut.type !== 'none' && clip.animOut.duration > 0) return true;
+  if (clip.animCombo && clip.animCombo.type !== 'none' && clip.animCombo.duration > 0) return true;
+  if (clip.transitionIn && clip.transitionIn.type !== 'none' && clip.transitionIn.duration > 0) return true;
+  if (clip.transitionOut && clip.transitionOut.type !== 'none' && clip.transitionOut.duration > 0) return true;
+  const kf = clip.keyframes;
+  if (kf) {
+    for (const k in kf) {
+      const arr = kf[k as keyof typeof kf];
+      if (arr && arr.length > 0) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Determines whether the current frame can render via a native GPU-composited
+ * <video> layer + transparent overlay canvas (CapRocket-style passthrough)
+ * with exact visual parity instead of copying video pixels through Canvas 2D.
+ */
+export function evaluatePassthroughPlan(
+  project: ProjectData,
+  time: number,
+  mediaMap: Map<string, MediaAsset>,
+  renderTracks: TimelineTrack[],
+  cropModeClipId: string | null,
+  imageCache?: Map<string, HTMLImageElement>
+): PassthroughPlan {
+  if (cropModeClipId) return EMPTY_PASSTHROUGH;
+
+  let videoClip: TimelineClip | null = null;
+  let videoAsset: MediaAsset | null = null;
+  let overlayClips: TimelineClip[] | null = null;
+  let hasAnimatedOverlay = false;
+  let overlaySig = '';
+
+  const clips = project.clips;
+  for (let ti = 0; ti < renderTracks.length; ti++) {
+    const track = renderTracks[ti];
+    if (!track.visible || track.kind === 'audio') continue;
+
+    for (let ci = 0; ci < clips.length; ci++) {
+      const c = clips[ci];
+      if (c.trackId !== track.id || time < c.startTime || time > c.startTime + c.duration) continue;
+
+      if (c.kind === 'audio') continue;
+
+      if (c.kind === 'text') {
+        // Text below the video requires Canvas 2D z-order compositing
+        if (!videoClip) return EMPTY_PASSTHROUGH;
+        if (!overlayClips) overlayClips = [];
+        overlayClips.push(c);
+        if (!hasAnimatedOverlay && isOverlayClipAnimated(c)) hasAnimatedOverlay = true;
+        const ts = c.textStyle;
+        overlaySig += `T:${c.id}:${ts?.text ?? ''}:${ts?.color ?? ''}:${ts?.fontFamily ?? ''}:${ts?.fontSize ?? 0}:${ts?.backgroundEnabled ? 1 : 0}:${c.transform.positionX}:${c.transform.positionY}:${c.transform.scaleX}:${c.transform.scaleY}:${c.transform.rotation}:${c.transform.opacity}|`;
+        continue;
+      }
+
+      // Allow plain image overlays (logos, watermarks, stickers) above the video on the overlay canvas
+      if (c.kind === 'image' && videoClip !== null) {
+        if (c.blendMode && c.blendMode !== 'source-over') return EMPTY_PASSTHROUGH;
+        if (c.maskType && c.maskType !== 'none') return EMPTY_PASSTHROUGH;
+        if (c.effects.chromaKeyEnabled) return EMPTY_PASSTHROUGH;
+        if (!c.mediaId) continue;
+        const imgAsset = mediaMap.get(c.mediaId);
+        if (!imgAsset || imgAsset.missing || imgAsset.kind !== 'image') continue;
+        if (!overlayClips) overlayClips = [];
+        overlayClips.push(c);
+        if (!hasAnimatedOverlay && isOverlayClipAnimated(c)) hasAnimatedOverlay = true;
+        const imgEl = imageCache?.get(c.mediaId);
+        const readyFlag = imgEl && imgEl.complete && imgEl.naturalWidth > 0 ? 1 : 0;
+        overlaySig += `I:${c.id}:${c.mediaId}:${readyFlag}:${c.transform.positionX}:${c.transform.positionY}:${c.transform.scaleX}:${c.transform.scaleY}:${c.transform.rotation}:${c.transform.opacity}|`;
+        continue;
+      }
+
+      // Only one plain video layer is eligible for native passthrough
+      if (c.kind !== 'video' || videoClip !== null) return EMPTY_PASSTHROUGH;
+      if (!c.mediaId || c.reversed || c.freezeFrame || c.effects.chromaKeyEnabled) {
+        return EMPTY_PASSTHROUGH;
+      }
+      if (c.blendMode && c.blendMode !== 'source-over') return EMPTY_PASSTHROUGH;
+      if (c.maskType && c.maskType !== 'none') return EMPTY_PASSTHROUGH;
+
+      const asset = mediaMap.get(c.mediaId);
+      if (!asset || asset.missing || asset.kind !== 'video') return EMPTY_PASSTHROUGH;
+
+      videoClip = c;
+      videoAsset = asset;
+    }
+  }
+
+  if (!videoClip || !videoAsset) return EMPTY_PASSTHROUGH;
+
+  const localTime = clamp(time - videoClip.startTime, 0, videoClip.duration);
+  const rem = videoClip.duration - localTime;
+
+  // Fall back to Canvas 2D during any active clip transition or animation
+  if (videoClip.transitionIn.type !== 'none' && videoClip.transitionIn.duration > 0 && localTime < videoClip.transitionIn.duration) {
+    return EMPTY_PASSTHROUGH;
+  }
+  if (videoClip.transitionOut.type !== 'none' && videoClip.transitionOut.duration > 0 && rem < videoClip.transitionOut.duration) {
+    return EMPTY_PASSTHROUGH;
+  }
+  if (videoClip.animIn && videoClip.animIn.type !== 'none' && videoClip.animIn.duration > 0 && localTime < videoClip.animIn.duration + (videoClip.animIn.delay ?? 0)) {
+    return EMPTY_PASSTHROUGH;
+  }
+  if (videoClip.animOut && videoClip.animOut.type !== 'none' && videoClip.animOut.duration > 0 && rem < videoClip.animOut.duration) {
+    return EMPTY_PASSTHROUGH;
+  }
+  if (videoClip.animCombo && videoClip.animCombo.type !== 'none' && videoClip.animCombo.duration > 0) {
+    return EMPTY_PASSTHROUGH;
+  }
+
+  const evalT = evaluateTransform(videoClip, localTime);
+
+  // Fall back for crop rects, borders, or non-CSS pixel effects
+  if (
+    Math.abs(evalT.cropX) > 0.05 ||
+    Math.abs(evalT.cropY) > 0.05 ||
+    Math.abs(evalT.cropWidth - 100) > 0.05 ||
+    Math.abs(evalT.cropHeight - 100) > 0.05
+  ) {
+    return EMPTY_PASSTHROUGH;
+  }
+  if (Math.abs(evalT.temperature) > 1 || Math.abs(evalT.tint) > 1 || evalT.vignette > 0.2 || evalT.blur > 0.05) {
+    return EMPTY_PASSTHROUGH;
+  }
+  if (shouldDrawClipBorder(videoClip.transform.border, videoClip.transform.cornerBypass, evalT.borderWidth, evalT.borderOpacity)) {
+    return EMPTY_PASSTHROUGH;
+  }
+
+  const cornerRadiiPct = resolveCornerRadiiPct(videoClip, evalT);
+  const cssBorderRadius = hasAnyRoundedCorner(cornerRadiiPct)
+    ? `${cornerRadiiPct[0].toFixed(1)}% ${cornerRadiiPct[1].toFixed(1)}% ${cornerRadiiPct[2].toFixed(1)}% ${cornerRadiiPct[3].toFixed(1)}%`
+    : '0px';
+
+  const flipX = videoClip.transform.flipH ? -1 : 1;
+  const flipY = videoClip.transform.flipV ? -1 : 1;
+  const sx = evalT.scaleX * flipX;
+  const sy = evalT.scaleY * flipY;
+  const isIdentity =
+    Math.abs(evalT.positionX) < 0.01 &&
+    Math.abs(evalT.positionY) < 0.01 &&
+    Math.abs(evalT.rotation) < 0.01 &&
+    Math.abs(sx - 1) < 0.001 &&
+    Math.abs(sy - 1) < 0.001;
+
+  const cssTransform = isIdentity
+    ? 'translate3d(0, 0, 0)'
+    : `translate3d(${evalT.positionX}%, ${evalT.positionY}%, 0) rotate(${evalT.rotation}deg) scale(${sx}, ${sy})`;
+
+  return {
+    eligible: true,
+    clip: videoClip,
+    asset: videoAsset,
+    overlayClips: overlayClips ?? [],
+    hasAnimatedOverlay,
+    overlaySig,
+    cssTransform,
+    cssTransformOrigin: `${evalT.anchorX}% ${evalT.anchorY}%`,
+    cssOpacity: clamp(evalT.opacity, 0, 1),
+    cssFilter: buildFilterString(evalT, 0),
+    cssBorderRadius,
+  };
+}
+
+/**
+ * Draws only the transparent text & image overlay layer above the native GPU
+ * <video> plane — zero video drawImage or full-frame fillRect overhead.
+ */
+export function renderOverlayFrame(
+  ctx: CanvasRenderingContext2D,
+  overlayClips: TimelineClip[],
+  time: number,
+  width: number,
+  height: number,
+  options?: {
+    lowPerfPlayback?: boolean;
+    mediaCache?: MediaElementCache;
+    mediaMap?: Map<string, MediaAsset>;
+  }
+): void {
+  ctx.clearRect(0, 0, width, height);
+  for (let i = 0; i < overlayClips.length; i++) {
+    const clip = overlayClips[i];
+    const localTime = clamp(time - clip.startTime, 0, clip.duration);
+    if (clip.kind === 'text') {
+      drawTextOverlay(ctx, clip, localTime, width, height, {
+        lowPerfPlayback: options?.lowPerfPlayback,
+      });
+      continue;
+    }
+    if (clip.kind === 'image' && clip.mediaId && options?.mediaCache && options?.mediaMap) {
+      const asset = options.mediaMap.get(clip.mediaId);
+      if (!asset || asset.missing) continue;
+      const img = getOrCreateImageElement(options.mediaCache, asset);
+      if (!img || !img.complete || img.naturalWidth <= 0) continue;
+
+      const evalT = evaluateTransform(clip, localTime);
+      const anim = evaluateClipAnimations(clip, localTime, width, height);
+      const alpha = clamp(evalT.opacity * anim.alpha, 0, 1);
+      if (alpha <= 0.002) continue;
+
+      const natW = img.naturalWidth;
+      const natH = img.naturalHeight;
+      const cxPct = clamp(evalT.cropX, 0, 95);
+      const cyPct = clamp(evalT.cropY, 0, 95);
+      const cwPct = clamp(evalT.cropWidth, 5, 100 - cxPct);
+      const chPct = clamp(evalT.cropHeight, 5, 100 - cyPct);
+      const sx = natW * (cxPct / 100);
+      const sy = natH * (cyPct / 100);
+      const sw = Math.max(1, natW * (cwPct / 100));
+      const sh = Math.max(1, natH * (chPct / 100));
+      const srcAspect = sw / sh;
+      const canvasAspect = width / height;
+      let dw = width;
+      let dh = height;
+      if (srcAspect > canvasAspect) dh = width / srcAspect;
+      else dw = height * srcAspect;
+
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      const cx = width / 2 + (evalT.positionX / 100) * width + anim.offsetX;
+      const cy = height / 2 + (evalT.positionY / 100) * height + anim.offsetY;
+      const pivotX = ((evalT.anchorX - 50) / 100) * width;
+      const pivotY = ((evalT.anchorY - 50) / 100) * height;
+      ctx.translate(cx + pivotX, cy + pivotY);
+      ctx.rotate(((evalT.rotation + anim.rotationDeg) * Math.PI) / 180);
+      ctx.scale(
+        evalT.scaleX * anim.scaleX * (clip.transform.flipH ? -1 : 1),
+        evalT.scaleY * anim.scaleY * (clip.transform.flipV ? -1 : 1)
+      );
+      ctx.translate(-pivotX, -pivotY);
+      const cornerRadiiPct = resolveCornerRadiiPct(clip, evalT);
+      if (hasAnyRoundedCorner(cornerRadiiPct)) {
+        clipRoundedRect(ctx, -dw / 2, -dh / 2, dw, dh, resolveCornerRadiiPx(dw, dh, cornerRadiiPct));
+      }
+      ctx.drawImage(img, sx, sy, sw, sh, -dw / 2, -dh / 2, dw, dh);
+      ctx.restore();
+    }
+  }
 }

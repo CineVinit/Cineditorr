@@ -173,6 +173,8 @@ export async function generateProxyVideo(
   video.src = asset.objectUrl;
   video.crossOrigin = 'anonymous';
   video.playsInline = true;
+  video.disablePictureInPicture = true;
+  video.disableRemotePlayback = true;
   video.preload = 'auto';
 
   await new Promise<void>((resolve, reject) => {
@@ -204,7 +206,10 @@ export async function generateProxyVideo(
   canvas.height = proxyH;
   const ctx = canvas.getContext('2d', { alpha: false });
   if (!ctx) {
-    video.src = '';
+    canvas.width = 0;
+    canvas.height = 0;
+    video.removeAttribute('src');
+    video.load();
     throw new Error('Could not create canvas context for proxy encoding.');
   }
 

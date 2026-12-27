@@ -43,6 +43,7 @@ import {
   computeMaxSourceHeight,
   detectExportCapabilities,
   estimateExportBytes,
+  exportTimelineAudioOnlyWav,
   exportTimelineNativeFfmpeg,
   exportTimelineToBlob,
   ExportProgress,
@@ -58,8 +59,10 @@ import {
   NativeExportCapabilities,
   NativeExportDestinationValidation,
   openFolderInExplorerNative,
+  pickFfmpegExeNative,
   pickFolderNative,
   probeExportCapabilitiesNative,
+  setCustomFfmpegPathNative,
   validateExportDestinationNative,
 } from '../desktop/tauriBridge';
 import { createMediaElementCache, disposeMediaElementCache, renderFrame } from '../engine/renderer';
@@ -479,11 +482,52 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   const hwAvailableForCodec = isDesktop && activeHwList.length > 0;
   const nativeFfmpegReady = Boolean(isDesktop && nativeCaps?.ffmpegAvailable);
 
+  const [locatingFfmpeg, setLocatingFfmpeg] = useState(false);
+  const [exportingAudio, setExportingAudio] = useState(false);
+
+  const handleExportAudioOnly = async () => {
+    if (totalDuration <= 0.05 || exportingAudio) return;
+    setExportingAudio(true);
+    setError(null);
+    try {
+      const res = await exportTimelineAudioOnlyWav(project, settings.audioSampleRate ?? 48000);
+      const url = URL.createObjectURL(res.blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = res.filename;
+      a.click();
+      window.setTimeout(() => URL.revokeObjectURL(url), 4000);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Audio export failed.');
+    } finally {
+      setExportingAudio(false);
+    }
+  };
+
+  const handleLocateFfmpeg = async () => {
+    if (!isDesktop) return;
+    setLocatingFfmpeg(true);
+    setError(null);
+    try {
+      const picked = await pickFfmpegExeNative();
+      if (!picked) return;
+      await setCustomFfmpegPathNative(picked);
+      const refreshed = await probeExportCapabilitiesNative();
+      if (refreshed) {
+        setNativeCaps(refreshed);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not validate selected FFmpeg executable.');
+    } finally {
+      setLocatingFfmpeg(false);
+    }
+  };
+
   // Auto-keep codec valid if user switched from native -> browser or codec unsupported
   const codecError = useMemo(() => {
     if (settings.format === 'mp4') {
       if (isDesktop && !capsLoading && nativeCaps && !nativeCaps.ffmpegAvailable) {
-        return 'FFmpeg was not detected on PATH. Install FFmpeg or include it beside CineEditor.exe for native MP4 encoding.';
+        return 'FFmpeg was not found automatically. Click "Locate FFmpeg..." to select ffmpeg.exe, or rebuild the Windows installer with bundled FFmpeg.';
       }
       if (isDesktop && !capsLoading && nativeCaps?.ffmpegAvailable) {
         if (videoCodec === 'h265' && !hevcSupported) {
@@ -1005,9 +1049,31 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                 Streams frames directly to FFmpeg with bounded decoder memory — safe for Celeron N3150 &amp; 4 GB RAM.
               </p>
               {isDesktop && nativeCaps?.ffmpegAvailable && (
-                <div className="pt-1 font-mono text-[9px] text-[#6ee7b7] truncate" title={nativeCaps.ffmpegVersion ?? ''}>
-                  FFmpeg ready · {hwAvailableForCodec ? `HW: ${activeHwList[0]}` : 'SW fallback'}
+                <div className="pt-1 space-y-0.5 font-mono text-[9px]">
+                  <div className="text-[#6ee7b7] truncate">
+                    FFmpeg ready · {hwAvailableForCodec ? `HW: ${activeHwList[0]}` : 'SW fallback'}
+                  </div>
+                  {nativeCaps.ffmpegVersion && (
+                    <div className="text-[#a5b4fc] truncate" title={nativeCaps.ffmpegVersion}>
+                      {nativeCaps.ffmpegVersion}
+                    </div>
+                  )}
+                  {nativeCaps.ffmpegPath && (
+                    <div className="text-[#8d86b0] truncate" title={nativeCaps.ffmpegPath}>
+                      {nativeCaps.ffmpegPath}
+                    </div>
+                  )}
                 </div>
+              )}
+              {isDesktop && !capsLoading && nativeCaps && !nativeCaps.ffmpegAvailable && (
+                <button
+                  type="button"
+                  onClick={() => void handleLocateFfmpeg()}
+                  disabled={locatingFfmpeg}
+                  className="mt-1 w-full px-2 py-1 rounded bg-[#2d1a26] hover:bg-[#3f2234] border border-[#61273b] text-[10px] font-medium text-[#fecdd3] transition-colors disabled:opacity-50"
+                >
+                  {locatingFfmpeg ? 'Checking...' : 'Locate ffmpeg.exe...'}
+                </button>
               )}
             </div>
           </aside>
@@ -1192,9 +1258,21 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                   )}
 
                   {codecError && (
-                    <div className="p-2.5 rounded-lg bg-[#2e1620] border border-[#61273b] text-[#fecdd3] text-[11px] flex items-start gap-2">
-                      <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-[#f43f5e]" />
-                      <span>{codecError}</span>
+                    <div className="p-2.5 rounded-lg bg-[#2e1620] border border-[#61273b] text-[#fecdd3] text-[11px] flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-start gap-2 min-w-0 flex-1">
+                        <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-[#f43f5e]" />
+                        <span>{codecError}</span>
+                      </div>
+                      {isDesktop && !nativeCaps?.ffmpegAvailable && (
+                        <button
+                          type="button"
+                          onClick={() => void handleLocateFfmpeg()}
+                          disabled={locatingFfmpeg}
+                          className="px-2.5 py-1 rounded bg-[#7c3aed] hover:bg-[#8b5cf6] text-white text-[10px] font-semibold whitespace-nowrap shrink-0 disabled:opacity-50"
+                        >
+                          {locatingFfmpeg ? 'Validating...' : 'Locate FFmpeg...'}
+                        </button>
+                      )}
                     </div>
                   )}
 
@@ -1908,6 +1986,15 @@ export const ExportModal: React.FC<ExportModalProps> = ({
               </button>
             ) : (
               <>
+                <button
+                  type="button"
+                  disabled={totalDuration <= 0.05 || exportingAudio}
+                  onClick={() => void handleExportAudioOnly()}
+                  className="px-3 py-2 rounded-lg bg-[#1d1b2d] hover:bg-[#2a2640] border border-[#343050] disabled:opacity-40 text-[#d4cff0] text-[12px] font-medium whitespace-nowrap"
+                  title="Export mixed timeline audio as lossless stereo WAV"
+                >
+                  {exportingAudio ? 'Mixing WAV...' : 'Audio Only (WAV)'}
+                </button>
                 <button
                   onClick={onClose}
                   className="px-4 py-2 rounded-lg bg-[#1d1b2d] hover:bg-[#2a2640] text-[#d4cff0] text-[12px] font-medium"

@@ -766,7 +766,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       <p className="text-[#d4cff0]">{hwDiag.activeSummary}</p>
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 font-mono text-[10px] text-[#b4add6]">
                         <div>GPU: {hwDiag.gpuRenderer || 'Not reported'}</div>
-                        <div>FFmpeg: {hwDiag.ffmpegAvailable ? 'Available' : hwDiag.environment === 'browser' ? 'Desktop app only' : 'Not found'}</div>
+                        <div>FFmpeg: {hwDiag.ffmpegAvailable ? 'Available' : hwDiag.environment === 'browser' ? 'Desktop app only' : 'Not found (use Export → Locate FFmpeg)'}</div>
                         <div>QSV: {hwDiag.intelQsvDetected ? 'Detected' : 'Not detected'}</div>
                         <div>D3D11VA / MF: {hwDiag.d3d11vaDetected || hwDiag.windowsMfDetected ? 'Detected' : 'Not detected'}</div>
                       </div>

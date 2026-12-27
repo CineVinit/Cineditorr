@@ -18,6 +18,7 @@ import {
   shouldDrawClipBorder,
   traceRoundedRect,
 } from './cornerMask';
+import { evaluateClipAnimations } from './clipAnimations';
 
 interface TextBitmapCacheEntry {
   canvas: HTMLCanvasElement;
@@ -356,6 +357,17 @@ export function drawTextOverlay(
     }
   }
 
+  // Apply CapRocket-style In / Out / Combo animations on top of the cached bitmap!
+  const clipAnim = evaluateClipAnimations(clip, localTime, width, height);
+  alpha *= clipAnim.alpha;
+  animOffsetX += clipAnim.offsetX;
+  animOffsetY += clipAnim.offsetY;
+  if (clipAnim.wipeIn01 !== null) {
+    maskProgress01 = Math.min(maskProgress01, clipAnim.wipeIn01);
+  } else if (clipAnim.wipeOut01 !== null) {
+    maskProgress01 = Math.min(maskProgress01, clipAnim.wipeOut01);
+  }
+
   // Transition opacity fade support
   if (clip.transitionIn.type !== 'none' && clip.transitionIn.duration > 0 && localTime < clip.transitionIn.duration) {
     alpha *= clamp(localTime / clip.transitionIn.duration, 0, 1);
@@ -422,7 +434,7 @@ export function drawTextOverlay(
     effectiveKinetic = 'word';
   }
 
-  const effectiveBlur = lowPerf ? 0 : Math.max(0, evalT.textBlur * baseScale);
+  const effectiveBlur = lowPerf ? 0 : Math.max(0, (evalT.textBlur + clipAnim.blurPx) * baseScale);
   const useShadow = style.shadow && evalT.shadowOpacity > 0.01 && !lowPerf;
   const useGlow = Boolean(style.glowEnabled && evalT.glowOpacity > 0.01 && !lowPerf);
 
@@ -469,6 +481,16 @@ export function drawTextOverlay(
         style.backgroundPaddingX ?? 0.45,
         style.backgroundPaddingY ?? 0.25,
         style.backgroundRadius ?? 10,
+        style.backgroundMode || 'box',
+        style.backgroundFillMode || 'solid',
+        style.backgroundGradientStart || '',
+        style.backgroundGradientEnd || '',
+        style.backgroundGradientAngle ?? 135,
+        style.backgroundAccentColor || '',
+        style.backgroundShadow ? 1 : 0,
+        style.backgroundMinWidthPct ?? 0,
+        style.backgroundBorderColor || '',
+        style.backgroundBorderWidth ?? 0,
         clip.transform.cornerBypass ? 1 : 0,
         clip.transform.cornersLinked === false ? 0 : 1,
         evalT.cornerRadius.toFixed(1),
@@ -494,8 +516,8 @@ export function drawTextOverlay(
     ctx.globalCompositeOperation = style.blendMode;
   }
   ctx.translate(cx + pivotX, cy + pivotY);
-  ctx.rotate((evalT.rotation * Math.PI) / 180);
-  ctx.scale(evalT.scaleX * animScale, evalT.scaleY * animScale);
+  ctx.rotate(((evalT.rotation + clipAnim.rotationDeg) * Math.PI) / 180);
+  ctx.scale(evalT.scaleX * animScale * clipAnim.scaleX, evalT.scaleY * animScale * clipAnim.scaleY);
   ctx.translate(-pivotX, -pivotY);
 
   if (canUseBitmapCache) {
@@ -546,19 +568,39 @@ export function drawTextOverlay(
       targetCtx.clip();
     }
 
+    const bgMode = style.backgroundMode || 'box';
+    const minPosterW =
+      bgMode === 'banner'
+        ? width * 0.96
+        : bgMode === 'poster'
+        ? Math.max(layout.maxWidth + padX * 2, width * clamp((style.backgroundMinWidthPct ?? 62) / 100, 0.2, 0.98))
+        : (style.backgroundMinWidthPct ?? 0) > 0
+        ? Math.max(layout.maxWidth + padX * 2, width * clamp((style.backgroundMinWidthPct ?? 0) / 100, 0.1, 0.98))
+        : layout.maxWidth + padX * 2;
+    const posterBoxW = Math.max(layout.maxWidth + padX * 2, minPosterW);
+    const posterExtraY = bgMode === 'poster' ? padY * 0.45 : 0;
+    const posterBoxH = layout.totalHeight + padY * 2 + posterExtraY * 2;
+    let posterBoxX = -posterBoxW / 2;
+    if (style.align === 'left' && bgMode !== 'banner') posterBoxX = -padX;
+    if (style.align === 'right' && bgMode !== 'banner') posterBoxX = -posterBoxW + padX;
+    const posterBoxY = -posterBoxH / 2;
+
     if (style.backgroundEnabled) {
-      const rgb = hexToRgb(style.backgroundColor);
       const textRadiiPct = resolveCornerRadiiPct(clip, evalT);
       const useCustomRadii =
         hasAnyRoundedCorner(textRadiiPct) || Boolean(clip.transform.cornerBypass);
       const bgRadiiPx: CornerRadiiPx = clip.transform.cornerBypass
         ? [0, 0, 0, 0]
+        : bgMode === 'pill'
+        ? [posterBoxH / 2, posterBoxH / 2, posterBoxH / 2, posterBoxH / 2]
+        : bgMode === 'banner'
+        ? [0, 0, 0, 0]
         : useCustomRadii
-        ? resolveCornerRadiiPx(boxW, boxH, textRadiiPct)
+        ? resolveCornerRadiiPx(posterBoxW, posterBoxH, textRadiiPct)
         : (() => {
             const r = Math.min(
-              Math.max(0, (style.backgroundRadius ?? 10) * baseScale),
-              Math.min(boxW, boxH) / 2
+              Math.max(0, (style.backgroundRadius ?? (bgMode === 'poster' ? 18 : 10)) * baseScale),
+              Math.min(posterBoxW, posterBoxH) / 2
             );
             return [r, r, r, r] as CornerRadiiPx;
           })();
@@ -566,11 +608,60 @@ export function drawTextOverlay(
       if (!lowPerf && (style.backgroundBlur ?? 0) > 0) {
         targetCtx.filter = `blur(${((style.backgroundBlur ?? 0) * baseScale * 0.25).toFixed(1)}px)`;
       }
-      targetCtx.fillStyle = `rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, ${clamp(evalT.backgroundOpacity, 0, 1)})`;
+      if (!lowPerf && style.backgroundShadow) {
+        targetCtx.shadowColor = 'rgba(0,0,0,0.48)';
+        targetCtx.shadowBlur = 20 * baseScale;
+        targetCtx.shadowOffsetX = 0;
+        targetCtx.shadowOffsetY = 8 * baseScale;
+      }
+      const bgAlpha = clamp(evalT.backgroundOpacity, 0, 1);
+      if (style.backgroundFillMode === 'gradient') {
+        const startRgb = hexToRgb(style.backgroundGradientStart || style.backgroundColor || '#1e1b4b');
+        const endRgb = hexToRgb(style.backgroundGradientEnd || '#7c3aed');
+        const rad = (((style.backgroundGradientAngle ?? 135) - 90) * Math.PI) / 180;
+        const cxG = posterBoxX + posterBoxW / 2;
+        const cyG = posterBoxY + posterBoxH / 2;
+        const rG = Math.hypot(posterBoxW, posterBoxH) / 2;
+        const grad = targetCtx.createLinearGradient(
+          cxG - Math.cos(rad) * rG,
+          cyG - Math.sin(rad) * rG,
+          cxG + Math.cos(rad) * rG,
+          cyG + Math.sin(rad) * rG
+        );
+        grad.addColorStop(0, `rgba(${startRgb.r}, ${startRgb.g}, ${startRgb.b}, ${bgAlpha})`);
+        grad.addColorStop(1, `rgba(${endRgb.r}, ${endRgb.g}, ${endRgb.b}, ${bgAlpha})`);
+        targetCtx.fillStyle = grad;
+      } else {
+        const rgb = hexToRgb(style.backgroundColor);
+        targetCtx.fillStyle = `rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, ${bgAlpha})`;
+      }
       targetCtx.beginPath();
-      traceRoundedRect(targetCtx, boxX, boxY, boxW, boxH, bgRadiiPx);
+      traceRoundedRect(targetCtx, posterBoxX, posterBoxY, posterBoxW, posterBoxH, bgRadiiPx);
       targetCtx.fill();
+
+      // Poster accent stripe along the left or bottom edge
+      if (bgMode === 'poster' && style.backgroundAccentColor) {
+        targetCtx.shadowColor = 'transparent';
+        targetCtx.shadowBlur = 0;
+        targetCtx.save();
+        targetCtx.clip();
+        targetCtx.fillStyle = style.backgroundAccentColor;
+        const stripeW = Math.max(4, 8 * baseScale);
+        targetCtx.fillRect(posterBoxX, posterBoxY, stripeW, posterBoxH);
+        targetCtx.restore();
+      }
       targetCtx.restore();
+
+      // Poster background border stroke (dedicated control, independent of video border)
+      if ((style.backgroundBorderWidth ?? 0) > 0.2) {
+        targetCtx.save();
+        targetCtx.strokeStyle = style.backgroundBorderColor || '#a855f7';
+        targetCtx.lineWidth = (style.backgroundBorderWidth ?? 2) * baseScale;
+        targetCtx.beginPath();
+        traceRoundedRect(targetCtx, posterBoxX, posterBoxY, posterBoxW, posterBoxH, bgRadiiPx);
+        targetCtx.stroke();
+        targetCtx.restore();
+      }
 
       const borderWidthPx = Math.max(0, evalT.borderWidth * baseScale);
       const borderOpacity = clamp(evalT.borderOpacity, 0, 1);
@@ -583,7 +674,7 @@ export function drawTextOverlay(
         ) &&
         clip.transform.border
       ) {
-        drawRoundedBorder(targetCtx, boxX, boxY, boxW, boxH, bgRadiiPx, {
+        drawRoundedBorder(targetCtx, posterBoxX, posterBoxY, posterBoxW, posterBoxH, bgRadiiPx, {
           color: clip.transform.border.color,
           colorAnimTarget: clip.transform.border.colorAnimTarget,
           colorMix: evalT.borderColorMix,
@@ -595,7 +686,7 @@ export function drawTextOverlay(
       }
     }
 
-    if (effectiveBlur > 0.1) {
+    if (!lowPerf && effectiveBlur > 0.1) {
       targetCtx.filter = `blur(${effectiveBlur.toFixed(1)}px)`;
     }
 
@@ -765,21 +856,33 @@ export function drawTextOverlay(
         (evalT.strokeWidth * 2 + (useShadow ? style.shadowBlur ?? 10 : 0) + (useGlow ? style.glowBlur ?? 18 : 0) + effectiveBlur * 2) * baseScale + 12
       )
     );
-    const boxW = Math.ceil(layout.maxWidth + padX * 2);
-    const boxH = Math.ceil(layout.totalHeight + padY * 2);
-    const offW = Math.min(2048, boxW + bleed * 2);
-    const offH = Math.min(1024, boxH + bleed * 2);
+    const bgMode = style.backgroundMode || 'box';
+    const minPosterW =
+      style.backgroundEnabled && bgMode === 'banner'
+        ? width * 0.96
+        : style.backgroundEnabled && bgMode === 'poster'
+        ? Math.max(layout.maxWidth + padX * 2, width * clamp((style.backgroundMinWidthPct ?? 62) / 100, 0.2, 0.98))
+        : style.backgroundEnabled && (style.backgroundMinWidthPct ?? 0) > 0
+        ? Math.max(layout.maxWidth + padX * 2, width * clamp((style.backgroundMinWidthPct ?? 0) / 100, 0.1, 0.98))
+        : layout.maxWidth + padX * 2;
+    const posterExtraY = style.backgroundEnabled && bgMode === 'poster' ? padY * 0.45 : 0;
+    const boxW = Math.ceil(Math.max(layout.maxWidth + padX * 2, minPosterW));
+    const boxH = Math.ceil(layout.totalHeight + padY * 2 + posterExtraY * 2);
+    const maxOffW = lowPerf ? 1024 : 2048;
+    const maxOffH = lowPerf ? 576 : 1024;
+    const offW = Math.min(maxOffW, boxW + bleed * 2);
+    const offH = Math.min(maxOffH, boxH + bleed * 2);
 
-    let boxX = -layout.maxWidth / 2 - padX;
-    if (style.align === 'left') boxX = -padX;
-    if (style.align === 'right') boxX = -layout.maxWidth - padX;
-    const boxY = -layout.totalHeight / 2 - padY;
+    let boxX = -boxW / 2;
+    if (style.align === 'left' && !(style.backgroundEnabled && bgMode === 'banner')) boxX = -padX;
+    if (style.align === 'right' && !(style.backgroundEnabled && bgMode === 'banner')) boxX = -boxW + padX;
+    const boxY = -boxH / 2;
 
     const offscreen = document.createElement('canvas');
     offscreen.width = offW;
     offscreen.height = offH;
     const offCtx = offscreen.getContext('2d');
-    if (offCtx && offW < 2048 && offH < 1024) {
+    if (offCtx && offW <= maxOffW && offH <= maxOffH) {
       const originX = -boxX + bleed;
       const originY = -boxY + bleed;
       measureAndRender(offCtx, originX, originY);

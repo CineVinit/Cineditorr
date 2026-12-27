@@ -18,6 +18,7 @@ import {
   Move,
   RotateCcw,
   Camera,
+  Activity,
 } from 'lucide-react';
 import {
   AspectRatio,
@@ -32,8 +33,10 @@ import {
 import { clamp, formatTimecode, getDimensionsForAspect } from '../utils/format';
 import {
   computeFittedMediaBox,
+  evaluatePassthroughPlan,
   MediaElementCache,
   renderFrame,
+  renderOverlayFrame,
 } from '../engine/renderer';
 import { performanceManager } from '../engine/performanceManager';
 import { backgroundRenderCache } from '../engine/renderCache';
@@ -142,6 +145,8 @@ const PreviewPanelInner: React.FC<PreviewPanelProps> = ({
   mediaCache,
 }) => {
   const [guidesMenuOpen, setGuidesMenuOpen] = useState(false);
+  const [diagOpen, setDiagOpen] = useState(false);
+  const [diagSnap, setDiagSnap] = useState(() => performanceManager.getSnapshot());
   const [localScrubbing, setLocalScrubbing] = useState(false);
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
@@ -152,7 +157,23 @@ const PreviewPanelInner: React.FC<PreviewPanelProps> = ({
   );
   const anyGuideActive = guides.showSafeArea || guides.showCenterGuides || guides.showGrid;
   const containerRef = useRef<HTMLDivElement>(null);
+  const viewportFrameRef = useRef<HTMLDivElement>(null);
+  const passthroughHostRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const overlayCanvasRef = useRef<HTMLCanvasElement>(null);
+  const mountedVideoRef = useRef<{
+    clipId: string;
+    el: HTMLVideoElement;
+    transform: string;
+    origin: string;
+    opacity: string;
+    filter: string;
+    borderRadius: string;
+  } | null>(null);
+  const overlayCtxRef = useRef<CanvasRenderingContext2D | null>(null);
+  const lastOverlaySigRef = useRef<string>('');
+  const renderModeRef = useRef<'native' | 'canvas'>('canvas');
+  const [diagMode, setDiagMode] = useState<'native' | 'canvas'>('canvas');
   const scrubbingActive = isScrubbing || localScrubbing;
   const tier = performanceManager.getBudget().tier;
   const qualityCap: PreviewResolution =
@@ -228,11 +249,177 @@ const PreviewPanelInner: React.FC<PreviewPanelProps> = ({
 
   const ctxRef = useRef<CanvasRenderingContext2D | null>(null);
   const lastDrawnTimeRef = useRef<number>(-1);
+  const avgRenderMsRef = useRef<number>(8);
+
+  const detachPassthroughVideo = () => {
+    const mounted = mountedVideoRef.current;
+    if (mounted) {
+      try {
+        if (mounted.el.parentElement === passthroughHostRef.current) {
+          passthroughHostRef.current?.removeChild(mounted.el);
+        }
+        mounted.el.style.transform = '';
+        mounted.el.style.transformOrigin = '';
+        mounted.el.style.opacity = '';
+        mounted.el.style.filter = '';
+        mounted.el.style.borderRadius = '';
+        mounted.el.style.position = '';
+        mounted.el.style.inset = '';
+        mounted.el.style.width = '';
+        mounted.el.style.height = '';
+        mounted.el.style.objectFit = '';
+        mounted.el.style.pointerEvents = '';
+        mounted.el.style.willChange = '';
+      } catch {
+        // ignore detached node errors
+      }
+      mountedVideoRef.current = null;
+    }
+    const overlayCanvas = overlayCanvasRef.current;
+    if (overlayCanvas && overlayCanvas.style.visibility !== 'hidden') {
+      overlayCanvas.style.visibility = 'hidden';
+    }
+    const mainCanvas = canvasRef.current;
+    if (mainCanvas && mainCanvas.style.visibility !== 'visible') {
+      mainCanvas.style.visibility = 'visible';
+    }
+    lastOverlaySigRef.current = '';
+    renderModeRef.current = 'canvas';
+  };
+
+  useEffect(() => {
+    return () => detachPassthroughVideo();
+  }, []);
 
   const drawFrameAt = (time: number) => {
     const canvas = canvasRef.current;
     if (!canvas) return 0;
     const d = dimsRef.current;
+    const t0 = performance.now();
+
+    // CapRocket-style Native <video> Passthrough during active playback:
+    // lets Chromium/WebView2 display the hardware-decoded video plane directly
+    // without copying every frame through Canvas 2D, and only redraws the
+    // transparent text overlay canvas when text changes or animates.
+    if (isPlayingRef.current && !scrubbingActiveRef.current) {
+      const plan = evaluatePassthroughPlan(
+        projectRef.current,
+        time,
+        mediaMapRef.current,
+        renderTracksRef.current,
+        cropIdRef.current,
+        mediaCache.images
+      );
+      if (plan.eligible && plan.clip && passthroughHostRef.current) {
+        const video = mediaCache.videos.get(plan.clip.id);
+        if (video && video.readyState >= 2) {
+          const prev = mountedVideoRef.current;
+          if (!prev || prev.clipId !== plan.clip.id || prev.el !== video) {
+            if (prev && prev.el !== video && prev.el.parentElement === passthroughHostRef.current) {
+              passthroughHostRef.current.removeChild(prev.el);
+            }
+            video.controls = false;
+            video.playsInline = true;
+            video.disablePictureInPicture = true;
+            video.style.position = 'absolute';
+            video.style.inset = '0';
+            video.style.width = '100%';
+            video.style.height = '100%';
+            video.style.objectFit = 'contain';
+            video.style.pointerEvents = 'none';
+            video.style.willChange = 'transform';
+            if (video.parentElement !== passthroughHostRef.current) {
+              passthroughHostRef.current.appendChild(video);
+            }
+            if (video.paused && !video.seeking && video.readyState >= 1) {
+              video.play().catch(() => undefined);
+            }
+            mountedVideoRef.current = {
+              clipId: plan.clip.id,
+              el: video,
+              transform: '',
+              origin: '',
+              opacity: '',
+              filter: '',
+              borderRadius: '',
+            };
+          }
+
+          const state = mountedVideoRef.current!;
+          const opStr = String(plan.cssOpacity);
+          if (state.transform !== plan.cssTransform) {
+            video.style.transform = plan.cssTransform;
+            state.transform = plan.cssTransform;
+          }
+          if (state.origin !== plan.cssTransformOrigin) {
+            video.style.transformOrigin = plan.cssTransformOrigin;
+            state.origin = plan.cssTransformOrigin;
+          }
+          if (state.opacity !== opStr) {
+            video.style.opacity = opStr;
+            state.opacity = opStr;
+          }
+          if (state.filter !== plan.cssFilter) {
+            video.style.filter = plan.cssFilter;
+            state.filter = plan.cssFilter;
+          }
+          if (state.borderRadius !== plan.cssBorderRadius) {
+            video.style.borderRadius = plan.cssBorderRadius;
+            state.borderRadius = plan.cssBorderRadius;
+          }
+
+          if (canvas.style.visibility !== 'hidden') {
+            canvas.style.visibility = 'hidden';
+          }
+
+          const overlayCanvas = overlayCanvasRef.current;
+          if (plan.overlayClips.length > 0 && overlayCanvas) {
+            let resized = false;
+            if (overlayCanvas.width !== d.width || overlayCanvas.height !== d.height) {
+              overlayCanvas.width = d.width;
+              overlayCanvas.height = d.height;
+              overlayCtxRef.current = null;
+              resized = true;
+            }
+            if (overlayCanvas.style.visibility !== 'visible') {
+              overlayCanvas.style.visibility = 'visible';
+            }
+            if (resized || plan.hasAnimatedOverlay || lastOverlaySigRef.current !== plan.overlaySig) {
+              let oCtx = overlayCtxRef.current;
+              if (!oCtx) {
+                oCtx = overlayCanvas.getContext('2d', { alpha: true });
+                overlayCtxRef.current = oCtx;
+              }
+              if (oCtx) {
+                const budget = performanceManager.getBudget();
+                renderOverlayFrame(oCtx, plan.overlayClips, time, d.width, d.height, {
+                  lowPerfPlayback:
+                    budget.tier === 'ultra_low' || budget.tier === 'low' || avgRenderMsRef.current > 18,
+                  mediaCache,
+                  mediaMap: mediaMapRef.current,
+                });
+                lastOverlaySigRef.current = plan.overlaySig;
+              }
+            }
+          } else if (overlayCanvas && overlayCanvas.style.visibility !== 'hidden') {
+            overlayCanvas.style.visibility = 'hidden';
+            lastOverlaySigRef.current = '';
+          }
+
+          renderModeRef.current = 'native';
+          lastDrawnTimeRef.current = time;
+          const dt = performance.now() - t0;
+          avgRenderMsRef.current = avgRenderMsRef.current * 0.8 + dt * 0.2;
+          return dt;
+        }
+      }
+    }
+
+    // Fallback to full Canvas 2D compositor (paused, scrubbing, transitions, chroma key, blend modes, multi-video)
+    if (mountedVideoRef.current || renderModeRef.current === 'native') {
+      detachPassthroughVideo();
+    }
+
     if (canvas.width !== d.width || canvas.height !== d.height) {
       canvas.width = d.width;
       canvas.height = d.height;
@@ -244,10 +431,10 @@ const PreviewPanelInner: React.FC<PreviewPanelProps> = ({
       ctxRef.current = ctx;
     }
     if (!ctx) return 0;
-    const t0 = performance.now();
-    // Fast-path: reuse cached composite frame for expensive sections when not cropping or scrubbing
-    if (!cropIdRef.current && !scrubbingActiveRef.current) {
-      const cached = backgroundRenderCache.lookup(projectRef.current, time, d.width, d.height);
+
+    // Only reuse cached composite frames when PAUSED/IDLE (never freeze live playing video behind text overlays!)
+    if (!isPlayingRef.current && !cropIdRef.current && !scrubbingActiveRef.current) {
+      const cached = backgroundRenderCache.lookup(projectRef.current, time, d.width, d.height, false);
       if (cached) {
         ctx.drawImage(cached, 0, 0, d.width, d.height);
         lastDrawnTimeRef.current = time;
@@ -255,8 +442,21 @@ const PreviewPanelInner: React.FC<PreviewPanelProps> = ({
       }
     }
     const budget = performanceManager.getBudget();
+    let activeVisuals = 0;
+    const clips = projectRef.current.clips;
+    for (let i = 0; i < clips.length; i++) {
+      const c = clips[i];
+      if (c.kind !== 'audio' && time >= c.startTime && time <= c.startTime + c.duration) {
+        activeVisuals++;
+        if (activeVisuals >= 3) break;
+      }
+    }
     const lowPerfPlayback =
-      isPlayingRef.current && (budget.tier === 'ultra_low' || budget.tier === 'low');
+      isPlayingRef.current &&
+      (budget.tier === 'ultra_low' ||
+        budget.tier === 'low' ||
+        activeVisuals >= 3 ||
+        avgRenderMsRef.current > 18);
     renderFrame(ctx, projectRef.current, time, d.width, d.height, mediaCache, {
       cropModeClipId: cropIdRef.current,
       chromaMaxDim: chromaMaxDimRef.current,
@@ -265,12 +465,17 @@ const PreviewPanelInner: React.FC<PreviewPanelProps> = ({
       renderTracks: renderTracksRef.current,
     });
     lastDrawnTimeRef.current = time;
-    return performance.now() - t0;
+    const dt = performance.now() - t0;
+    if (isPlayingRef.current) {
+      avgRenderMsRef.current = avgRenderMsRef.current * 0.8 + dt * 0.2;
+    }
+    return dt;
   };
 
   // Immediate render when paused, scrubbing, or editing properties
   useEffect(() => {
     if (isPlaying) return;
+    detachPassthroughVideo();
     drawFrameAt(currentTime);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [project, currentTime, dims.width, dims.height, mediaCache, cropMode, selectedClip, chromaMaxDim, isPlaying]);
@@ -306,6 +511,36 @@ const PreviewPanelInner: React.FC<PreviewPanelProps> = ({
     return () => cancelAnimationFrame(rafId);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isPlaying, mediaCache, playTimeRef]);
+
+  // Subscribe to real performance metrics only when diagnostics HUD is toggled open
+  useEffect(() => {
+    if (!diagOpen) return;
+    setDiagSnap(performanceManager.getSnapshot());
+    setDiagMode(renderModeRef.current);
+    const unsub = performanceManager.subscribe((s) => setDiagSnap(s));
+    const timer = window.setInterval(() => {
+      setDiagSnap(performanceManager.getSnapshot());
+      setDiagMode(renderModeRef.current);
+    }, 600);
+    return () => {
+      unsub();
+      window.clearInterval(timer);
+    };
+  }, [diagOpen]);
+
+  const activeLayerCounts = useMemo(() => {
+    if (!diagOpen) return { video: 0, text: 0 };
+    let video = 0;
+    let text = 0;
+    for (let i = 0; i < project.clips.length; i++) {
+      const c = project.clips[i];
+      if (currentTime >= c.startTime && currentTime <= c.startTime + c.duration) {
+        if (c.kind === 'video' || c.kind === 'image') video++;
+        else if (c.kind === 'text') text++;
+      }
+    }
+    return { video, text };
+  }, [diagOpen, project.clips, currentTime]);
 
   // Stable DOM event listener signature (only re-attaches when active clip IDs change, NOT 60x/sec!)
   const activeClipSignature = useMemo(() => {
@@ -354,7 +589,7 @@ const PreviewPanelInner: React.FC<PreviewPanelProps> = ({
   }, [activeClipSignature, isPlaying, mediaCache, playTimeRef]);
 
   const handleFullscreen = () => {
-    const target = canvasRef.current || containerRef.current;
+    const target = viewportFrameRef.current || canvasRef.current || containerRef.current;
     if (!target) return;
     if (document.fullscreenElement) {
       document.exitFullscreen().catch(() => undefined);
@@ -483,24 +718,74 @@ const PreviewPanelInner: React.FC<PreviewPanelProps> = ({
           </button>
         )}
 
+        {/* Real-data Performance Diagnostic HUD (opt-in toggle in footer) */}
+        {diagOpen && (
+          <div className="absolute top-2.5 left-2.5 z-30 px-2.5 py-1.5 rounded-md bg-[#0e0c1a]/92 border border-[#343050] text-[10px] font-mono text-[#e4e0f5] space-y-0.5 pointer-events-none select-none shadow-xl">
+            <div className="flex items-center justify-between gap-3">
+              <span className="text-[#9e96c2]">FPS</span>
+              <span className={diagSnap.fps >= 24 || !isPlaying ? 'text-emerald-400' : 'text-amber-400'}>
+                {isPlaying ? `${diagSnap.fps} fps` : 'idle'} ({diagSnap.avgFrameMs} ms)
+              </span>
+            </div>
+            <div className="flex items-center justify-between gap-3">
+              <span className="text-[#9e96c2]">Dropped</span>
+              <span>{diagSnap.droppedFrames}</span>
+            </div>
+            <div className="flex items-center justify-between gap-3">
+              <span className="text-[#9e96c2]">Layers</span>
+              <span>{activeLayerCounts.video}V / {activeLayerCounts.text}T</span>
+            </div>
+            <div className="flex items-center justify-between gap-3">
+              <span className="text-[#9e96c2]">Preview</span>
+              <span>{dims.width}×{dims.height}</span>
+            </div>
+            <div className="flex items-center justify-between gap-3">
+              <span className="text-[#9e96c2]">Mode</span>
+              <span className={diagMode === 'native' ? 'text-emerald-400' : 'text-[#c4b5fd]'}>
+                {diagMode === 'native' ? 'Native GPU' : 'Canvas 2D'}
+              </span>
+            </div>
+            <div className="flex items-center justify-between gap-3">
+              <span className="text-[#9e96c2]">Heap RAM</span>
+              <span>{diagSnap.heapUsedMB !== null ? `${diagSnap.heapUsedMB} MB` : 'N/A'}</span>
+            </div>
+          </div>
+        )}
+
         <div
-          className="relative max-w-full max-h-full flex items-center justify-center rounded-md overflow-hidden ring-1 ring-[#2a2640] bg-black shadow-2xl"
+          ref={viewportFrameRef}
+          className="relative max-w-full max-h-full flex items-center justify-center rounded-md overflow-hidden ring-1 ring-[#2a2640] shadow-2xl"
           style={{
             aspectRatio: `${dims.width} / ${dims.height}`,
+            backgroundColor: project.settings.backgroundColor || '#000000',
             height: project.settings.aspectRatio === '9:16' ? '100%' : undefined,
             width: project.settings.aspectRatio !== '9:16' ? '100%' : undefined,
             maxWidth: '100%',
             maxHeight: '100%',
+            contain: 'layout paint style',
             transform: isViewTransformed
               ? `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`
               : undefined,
           }}
         >
+          {/* GPU-composited native <video> host (CapRocket-style passthrough during playback) */}
+          <div
+            ref={passthroughHostRef}
+            className="absolute inset-0 overflow-hidden pointer-events-none z-0"
+          />
           <canvas
             ref={canvasRef}
             width={dims.width}
             height={dims.height}
-            className="w-full h-full object-contain block"
+            className="relative z-[5] w-full h-full object-contain block"
+          />
+          {/* Transparent text & image overlay canvas drawn only when active overlays change/animate */}
+          <canvas
+            ref={overlayCanvasRef}
+            width={dims.width}
+            height={dims.height}
+            style={{ visibility: 'hidden' }}
+            className="absolute inset-0 z-10 w-full h-full object-contain pointer-events-none will-change-transform"
           />
 
           {/* Live 8-Handle Interactive Crop Overlay */}
@@ -855,6 +1140,19 @@ const PreviewPanelInner: React.FC<PreviewPanelProps> = ({
                 className="w-14 studio-slider"
               />
             </div>
+
+            <button
+              onClick={() => setDiagOpen((v) => !v)}
+              title="Toggle live playback performance diagnostics"
+              aria-label="Toggle performance diagnostics"
+              className={`p-1.5 rounded border transition-colors ${
+                diagOpen
+                  ? 'bg-[#7c3aed]/25 border-[#8b5cf6] text-[#ddd6fe]'
+                  : 'border-transparent text-[#9e96c2] hover:text-white hover:bg-[#1e1b2f]'
+              }`}
+            >
+              <Activity className="w-3.5 h-3.5" />
+            </button>
 
             <button
               onClick={handleFullscreen}

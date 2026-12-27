@@ -23,6 +23,10 @@ export type EasingType =
   | 'easeOut'
   | 'easeInOut'
   | 'smooth'
+  | 'bounce'
+  | 'elastic'
+  | 'back'
+  | 'spring'
   | 'bezier';
 
 export type CropAspectPreset =
@@ -107,10 +111,141 @@ export type TransitionType =
   | 'crossDissolve'
   | 'fadeBlack'
   | 'fadeWhite'
+  | 'flash'
   | 'wipeLeft'
+  | 'wipeRight'
+  | 'wipeUp'
+  | 'wipeDown'
+  | 'slideLeft'
+  | 'slideRight'
+  | 'slideUp'
+  | 'slideDown'
+  | 'pushLeft'
+  | 'pushRight'
+  | 'zoomIn'
+  | 'zoomOut'
+  | 'crossZoom'
+  | 'zoomBlur'
+  | 'whipPan'
+  | 'motionBlur'
+  | 'cameraPush'
+  | 'spin'
+  | 'blur'
+  | 'iris'
+  | 'glitch'
+  | 'rgbSplit'
+  | 'pixelate'
+  | 'filmBurn'
+  | 'lightLeak';
+
+export type ClipAnimInType =
+  | 'none'
+  | 'fadeIn'
+  | 'slideUp'
+  | 'slideDown'
+  | 'slideLeft'
   | 'slideRight'
   | 'zoomIn'
-  | 'blur';
+  | 'zoomOut'
+  | 'pop'
+  | 'bounce'
+  | 'elasticIn'
+  | 'springIn'
+  | 'swing'
+  | 'flipX'
+  | 'flipY'
+  | 'spinIn'
+  | 'rotateIn'
+  | 'blurIn'
+  | 'shakeIn'
+  | 'wipeIn';
+
+export type ClipAnimOutType =
+  | 'none'
+  | 'fadeOut'
+  | 'slideUp'
+  | 'slideDown'
+  | 'slideLeft'
+  | 'slideRight'
+  | 'zoomIn'
+  | 'zoomOut'
+  | 'popOut'
+  | 'bounceOut'
+  | 'elasticOut'
+  | 'springOut'
+  | 'shrink'
+  | 'drop'
+  | 'flipOut'
+  | 'spinOut'
+  | 'rotateOut'
+  | 'blurOut'
+  | 'wipeOut'
+  | 'dissolveOut';
+
+export type ClipAnimComboType =
+  | 'none'
+  | 'pendulum'
+  | 'pulse'
+  | 'breathe'
+  | 'float'
+  | 'wobble'
+  | 'kenBurns'
+  | 'zoomFade'
+  | 'popBounce'
+  | 'slideFade'
+  | 'spinZoom'
+  | 'shakeZoom'
+  | 'orbit'
+  | 'cinematicReveal'
+  | 'elasticBounce'
+  | 'smoothMotion'
+  | 'bounceLoop'
+  | 'shake'
+  | 'sway'
+  | 'wave';
+
+export interface ClipAnimationSpec<T extends string = string> {
+  type: T;
+  duration: number; // seconds
+  easing?: EasingType;
+  delay?: number; // seconds before animation starts
+  speed?: number; // multiplier 0.25..3 (default 1)
+  intensity?: number; // multiplier 0.1..2 (default 1)
+}
+
+export type ClipBlendMode =
+  | 'source-over'
+  | 'screen'
+  | 'multiply'
+  | 'overlay'
+  | 'lighten'
+  | 'darken'
+  | 'difference'
+  | 'soft-light'
+  | 'hard-light'
+  | 'color-dodge';
+
+export type ClipMaskType =
+  | 'none'
+  | 'rect'
+  | 'rounded'
+  | 'circle'
+  | 'diamond'
+  | 'heart'
+  | 'star'
+  | 'filmstrip'
+  | 'linearSplit';
+
+export type SpeedCurvePreset =
+  | 'normal'
+  | 'montage'
+  | 'hero'
+  | 'bullet'
+  | 'jumpCut'
+  | 'flashIn'
+  | 'flashOut';
+
+export type TextBackgroundMode = 'box' | 'banner' | 'pill' | 'poster';
 
 export type TextAnimation =
   | 'none'
@@ -263,6 +398,16 @@ export interface TextStyle {
   backgroundPaddingY?: number; // multiplier of fontSize
   backgroundRadius?: number; // px relative to 720p
   backgroundBlur?: number; // px (skipped in ultra_low playback)
+  backgroundMode?: TextBackgroundMode;
+  backgroundFillMode?: 'solid' | 'gradient';
+  backgroundGradientStart?: string;
+  backgroundGradientEnd?: string;
+  backgroundGradientAngle?: number;
+  backgroundAccentColor?: string;
+  backgroundShadow?: boolean;
+  backgroundMinWidthPct?: number; // 0..100 for poster/banner cards
+  backgroundBorderColor?: string;
+  backgroundBorderWidth?: number;
   marginX?: number; // safe horizontal inset %
   marginY?: number; // safe vertical inset %
   maskProgress?: number; // 0 to 100%
@@ -353,6 +498,12 @@ export interface TimelineClip {
   effects: ClipEffects;
   transitionIn: ClipTransition;
   transitionOut: ClipTransition;
+  animIn?: ClipAnimationSpec<ClipAnimInType>;
+  animOut?: ClipAnimationSpec<ClipAnimOutType>;
+  animCombo?: ClipAnimationSpec<ClipAnimComboType>;
+  maskType?: ClipMaskType;
+  blendMode?: ClipBlendMode;
+  speedCurve?: SpeedCurvePreset;
   keyframes: Partial<Record<KeyframeProperty, Keyframe[]>>;
   disabledAnimationProps?: KeyframeProperty[]; // disables playback without deleting keyframes
   armedAnimationProps?: KeyframeProperty[]; // auto-keyframe enabled per property

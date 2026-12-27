@@ -7,6 +7,7 @@ export interface DesktopInfo {
   proxyCacheDir: string;
   ffmpegAvailable: boolean;
   ffmpegVersion: string | null;
+  ffmpegPath: string | null;
   ffprobeAvailable: boolean;
 }
 
@@ -555,6 +556,7 @@ export async function getCacheErrorLogNative(): Promise<string> {
 export interface NativeExportCapabilities {
   ffmpegAvailable: boolean;
   ffmpegVersion: string | null;
+  ffmpegPath: string | null;
   ffprobeAvailable: boolean;
   encoders: string[];
   hasLibx264: boolean;
@@ -709,5 +711,32 @@ export async function finishFfmpegExportNative(
 export async function abortFfmpegExportNative(sessionId: string): Promise<void> {
   if (!isTauriDesktop() || !sessionId) return;
   await invokeNative<void>('abort_ffmpeg_export', { sessionId }).catch(() => undefined);
+}
+
+export async function pickFfmpegExeNative(): Promise<string | null> {
+  if (!isTauriDesktop()) return null;
+  const { open } = await loadDialog();
+  const selection = await open({
+    title: 'Locate FFmpeg Executable (ffmpeg.exe)',
+    multiple: false,
+    directory: false,
+    filters: [{ name: 'FFmpeg Executable', extensions: ['exe'] }],
+  });
+  if (!selection || Array.isArray(selection)) return null;
+  return selection;
+}
+
+export async function setCustomFfmpegPathNative(path: string | null): Promise<string | null> {
+  if (!isTauriDesktop()) return null;
+  return invokeNative<string | null>('set_custom_ffmpeg_path', { path });
+}
+
+export async function getCustomFfmpegPathNative(): Promise<string | null> {
+  if (!isTauriDesktop()) return null;
+  try {
+    return await invokeNative<string | null>('get_custom_ffmpeg_path');
+  } catch {
+    return null;
+  }
 }
 

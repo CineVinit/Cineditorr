@@ -45,6 +45,8 @@ import { CurveEditor } from './CurveEditor';
 import { PropertyKeyframeBinding, PropertyRow, PropertySliderRow } from './PropertyRow';
 import { TypographyInspector } from './TypographyInspector';
 import { CornersBorderSection } from './CornersBorderSection';
+import { ClipMotionSection } from './ClipMotionSection';
+import { gainToDbLabel, SPEED_CURVE_PRESETS } from '../engine/clipAnimations';
 
 type InspectorTab = 'video' | 'audio' | 'speed' | 'text' | 'keyframes';
 
@@ -1082,6 +1084,12 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 )}
               </div>
             )}
+            {/* Accordion: Animations, Transitions & Shape Masks */}
+            <ClipMotionSection
+              clip={selectedClip}
+              isText={isText}
+              onUpdateClip={onUpdateClip}
+            />
           </>
         )}
 
@@ -1110,6 +1118,12 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                   </button>
                 </div>
 
+                <div className="flex items-center justify-between text-[10px] font-mono text-[#a78bfa] px-0.5">
+                  <span>Gain Readout</span>
+                  <span className="tabular-nums text-white">
+                    {gainToDbLabel(selectedClip.muted ? 0 : valOf('volume'))}
+                  </span>
+                </div>
                 <PropertySliderRow
                   label="Volume"
                   value={Math.round(valOf('volume') * 100)}
@@ -1210,6 +1224,31 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                     <ArrowLeftRight className="w-3.5 h-3.5" />
                     Reverse
                   </button>
+                </div>
+                <div className="pt-2 space-y-1.5 border-t border-[#252238]">
+                  <span className="text-[11px] font-medium text-[#cfc9e8] block">Speed Curve</span>
+                  <div className="grid grid-cols-2 gap-1">
+                    {SPEED_CURVE_PRESETS.map((sc) => {
+                      const active = (selectedClip.speedCurve ?? 'normal') === sc.id;
+                      return (
+                        <button
+                          key={sc.id}
+                          type="button"
+                          title={sc.desc}
+                          onClick={() =>
+                            onUpdateClip(selectedClip.id, (c) => ({ ...c, speedCurve: sc.id }))
+                          }
+                          className={`py-1.5 px-2 rounded border text-[10px] text-left truncate transition-colors ${
+                            active
+                              ? 'bg-[#2a1f4a] border-[#8b5cf6] text-white font-semibold'
+                              : 'bg-[#1a1829] border-[#2b2742] text-[#b9b2d8] hover:text-white'
+                          }`}
+                        >
+                          {sc.label}
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
               </>
             ) : (

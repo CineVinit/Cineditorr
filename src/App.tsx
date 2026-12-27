@@ -253,6 +253,9 @@ export default function App() {
   isPlayingRef.current = isPlaying;
   const exportOpenRef = useRef(exportOpen);
   exportOpenRef.current = exportOpen;
+  const protectedVideosRef = useRef(new Set<string>());
+  const protectedAudiosRef = useRef(new Set<string>());
+  const protectedImagesRef = useRef(new Set<string>());
   const proxyQueuePausedRef = useRef(proxyQueuePaused);
   proxyQueuePausedRef.current = proxyQueuePaused;
   const proxyAbortMapRef = useRef(new Map<string, AbortController>());
@@ -1073,9 +1076,12 @@ export default function App() {
     const lookahead = budget.lookaheadSec;
     const now = performance.now();
 
-    const protectedVideos = new Set<string>();
-    const protectedAudios = new Set<string>();
-    const protectedImages = new Set<string>();
+    const protectedVideos = protectedVideosRef.current;
+    const protectedAudios = protectedAudiosRef.current;
+    const protectedImages = protectedImagesRef.current;
+    protectedVideos.clear();
+    protectedAudios.clear();
+    protectedImages.clear();
     let activeWaiting = false;
     let activeSig = '';
 
@@ -1122,8 +1128,8 @@ export default function App() {
         const targetRate = clamp(clip.speed, 0.25, 4);
 
         if (playing && !clip.reversed && !clip.freezeFrame) {
-          // Track when a forward-playing video decoder is still seeking or buffering
-          if (clip.kind === 'video' && (el.seeking || el.readyState < 2)) {
+          // Only hold playhead for primary video track buffering — secondary overlays never stall main video
+          if (clip.kind === 'video' && track.kind === 'video' && (el.seeking || el.readyState < 2)) {
             activeWaiting = true;
           }
 
@@ -1219,6 +1225,7 @@ export default function App() {
     let rafId = 0;
     let lastTs = performance.now();
     let lastUiSyncTs = 0;
+    let lastMediaSyncTs = lastTs;
     let waitStartTs = 0;
 
     // Initial sync on play start
@@ -1255,7 +1262,11 @@ export default function App() {
       if (advanceDt > 0) {
         playTimeRef.current = nextTime;
       }
-      syncMediaElementsAt(playTimeRef.current, true, false);
+      // Throttle steady-state DOM media polling to ~12.5 Hz (or immediately while waiting on seek/buffer)
+      if (playbackWaitingRef.current || now - lastMediaSyncTs >= 80) {
+        lastMediaSyncTs = now;
+        syncMediaElementsAt(playTimeRef.current, true, false);
+      }
 
       const uiSyncMs = performanceManager.getBudget().uiSyncMs;
       if (advanceDt > 0 && now - lastUiSyncTs >= uiSyncMs) {
@@ -2025,6 +2036,58 @@ export default function App() {
     });
     showToast('Split clip at playhead');
   }, [commitChange, selectedClipId, showToast]);
+
+  const handleSplitAllAtPlayhead = useCallback(() => {
+    const p = projectRef.current;
+    const t = playTimeRef.current;
+    const targets = p.clips.filter(
+      (c) => t > c.startTime + 0.08 && t < c.startTime + c.duration - 0.08
+    );
+    if (targets.length === 0) {
+      showToast('No clips cross the playhead to split');
+      return;
+    }
+    const targetIds = new Set(targets.map((c) => c.id));
+    commitChange((prev) => ({
+      ...prev,
+      clips: prev.clips.flatMap((clip) => {
+        if (!targetIds.has(clip.id)) return [clip];
+        const firstDuration = t - clip.startTime;
+        const secondDuration = clip.duration - firstDuration;
+        const kfsFirst: TimelineClip['keyframes'] = {};
+        const kfsSecond: TimelineClip['keyframes'] = {};
+        for (const [prop, list] of Object.entries(clip.keyframes)) {
+          if (!list) continue;
+          const a = list.filter((k) => k.time <= firstDuration).map((k) => ({ ...k }));
+          const b = list
+            .filter((k) => k.time >= firstDuration)
+            .map((k) => ({ ...k, id: uid('kf'), time: Number((k.time - firstDuration).toFixed(3)) }));
+          if (a.length > 0) kfsFirst[prop as KeyframeProperty] = a;
+          if (b.length > 0) kfsSecond[prop as KeyframeProperty] = b;
+        }
+        const first: TimelineClip = { ...clip, duration: firstDuration, keyframes: kfsFirst };
+        const second: TimelineClip = {
+          ...clip,
+          id: uid('clip'),
+          startTime: t,
+          duration: secondDuration,
+          sourceStart: clip.sourceStart + firstDuration * clip.speed,
+          transform: { ...clip.transform },
+          effects: { ...clip.effects },
+          transitionIn: { ...clip.transitionIn },
+          transitionOut: { ...clip.transitionOut },
+          animIn: clip.animIn ? { ...clip.animIn } : undefined,
+          animOut: clip.animOut ? { ...clip.animOut } : undefined,
+          animCombo: clip.animCombo ? { ...clip.animCombo } : undefined,
+          keyframes: kfsSecond,
+          textStyle: clip.textStyle ? { ...clip.textStyle } : undefined,
+          colorGradient: clip.colorGradient ? { ...clip.colorGradient } : undefined,
+        };
+        return [first, second];
+      }),
+    }));
+    showToast(`Split ${targets.length} clip${targets.length > 1 ? 's' : ''} at playhead`);
+  }, [commitChange, showToast]);
 
   const handleDeleteSelected = useCallback(() => {
     const idsToDelete =
@@ -2872,6 +2935,9 @@ export default function App() {
       } else if ((e.key === 's' || e.key === 'S') && !e.ctrlKey && !e.metaKey) {
         e.preventDefault();
         handleSplitAtPlayhead();
+      } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        handleSplitAllAtPlayhead();
       } else if (e.key === 'Delete' || e.key === 'Backspace') {
         if (selectedClipId) {
           e.preventDefault();
@@ -2983,6 +3049,7 @@ export default function App() {
     handleRedo,
     handleSaveProject,
     handleSeek,
+    handleSplitAllAtPlayhead,
     handleSplitAtPlayhead,
     handleStepFrame,
     handleToggleCropMode,

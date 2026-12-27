@@ -273,6 +273,62 @@ export const TypographyLibraryPanel: React.FC<TypographyLibraryPanelProps> = ({
       {/* PRESETS */}
       {subTab === 'presets' && (
         <div className="space-y-2">
+          <div className="grid grid-cols-2 gap-1.5">
+            <button
+              type="button"
+              onClick={() =>
+                onAddTextClip(
+                  'New Text',
+                  {
+                    text: 'New Text',
+                    fontSize: 56,
+                    fontWeight: 700,
+                    color: '#ffffff',
+                    shadow: true,
+                    backgroundEnabled: false,
+                  },
+                  { duration: 4 }
+                )
+              }
+              className="flex items-center justify-center gap-1.5 py-2 px-2 rounded-md bg-[#7c3aed] hover:bg-[#8b5cf6] border border-[#9333ea] text-[11px] font-semibold text-white transition-colors"
+            >
+              <Plus className="w-3.5 h-3.5 shrink-0" />
+              <span>New Text</span>
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                onAddTextClip(
+                  'Poster Card',
+                  {
+                    text: 'POSTER HEADLINE',
+                    fontSize: 52,
+                    fontWeight: 700,
+                    color: '#ffffff',
+                    backgroundEnabled: true,
+                    backgroundMode: 'poster',
+                    backgroundFillMode: 'gradient',
+                    backgroundGradientStart: '#1e1b4b',
+                    backgroundGradientEnd: '#7c3aed',
+                    backgroundGradientAngle: 135,
+                    backgroundOpacity: 0.92,
+                    backgroundAccentColor: '#ec4899',
+                    backgroundShadow: true,
+                    backgroundRadius: 18,
+                    backgroundPaddingX: 0.8,
+                    backgroundPaddingY: 0.45,
+                    backgroundMinWidthPct: 68,
+                  },
+                  { duration: 4 }
+                )
+              }
+              className="flex items-center justify-center gap-1.5 py-2 px-2 rounded-md bg-[#231a3d] hover:bg-[#312456] border border-[#7c3aed]/60 text-[11px] font-semibold text-[#ede9fe] transition-colors"
+            >
+              <Type className="w-3.5 h-3.5 text-[#f472b6] shrink-0" />
+              <span>Poster Card</span>
+            </button>
+          </div>
+
           <button
             onClick={() => subInputRef.current?.click()}
             className="w-full flex items-center justify-center gap-1.5 py-1.5 px-2.5 rounded-md bg-[#1e1b30] hover:bg-[#2a2642] border border-[#343050] text-[11px] font-medium text-[#e9e5f8] transition-colors"

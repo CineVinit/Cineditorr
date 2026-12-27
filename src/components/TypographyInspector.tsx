@@ -633,10 +633,10 @@ export const TypographyInspector: React.FC<TypographyInspectorProps> = ({
             />
           </div>
 
-          {/* Background Box */}
+          {/* Background Box / Poster Card */}
           <div className="pt-2 border-t border-[#252238] space-y-2">
             <label className="flex items-center justify-between text-[11px] text-[#b8b3d4] cursor-pointer">
-              <span>Background Box</span>
+              <span>Background / Poster Card</span>
               <input
                 type="checkbox"
                 checked={style.backgroundEnabled}
@@ -646,16 +646,151 @@ export const TypographyInspector: React.FC<TypographyInspectorProps> = ({
             </label>
             {style.backgroundEnabled && (
               <>
-                <PropertyRow label="Box Color">
-                  <div className="flex-1 flex justify-end">
-                    <input
-                      type="color"
-                      value={style.backgroundColor}
-                      onChange={(e) => updateText({ backgroundColor: e.target.value })}
-                      className="w-8 h-6 rounded border border-[#322d4c] bg-transparent cursor-pointer"
-                    />
+                <PropertyRow label="Style">
+                  <div className="flex-1 grid grid-cols-4 gap-0.5 bg-[#181626] p-0.5 rounded border border-[#2d2945] text-[10px]">
+                    {(['box', 'banner', 'pill', 'poster'] as const).map((mode) => {
+                      const active = (style.backgroundMode || 'box') === mode;
+                      return (
+                        <button
+                          key={mode}
+                          type="button"
+                          onClick={() => updateText({ backgroundMode: mode })}
+                          className={`py-0.5 rounded capitalize transition-colors ${
+                            active
+                              ? 'bg-[#7c3aed] text-white font-medium'
+                              : 'text-[#9e96c2] hover:text-white'
+                          }`}
+                        >
+                          {mode}
+                        </button>
+                      );
+                    })}
                   </div>
                 </PropertyRow>
+
+                <PropertyRow label="Fill">
+                  <div className="flex-1 grid grid-cols-2 gap-0.5 bg-[#181626] p-0.5 rounded border border-[#2d2945] text-[10px]">
+                    {(['solid', 'gradient'] as const).map((fm) => {
+                      const active = (style.backgroundFillMode || 'solid') === fm;
+                      return (
+                        <button
+                          key={fm}
+                          type="button"
+                          onClick={() => updateText({ backgroundFillMode: fm })}
+                          className={`py-0.5 rounded capitalize transition-colors ${
+                            active
+                              ? 'bg-[#7c3aed] text-white font-medium'
+                              : 'text-[#9e96c2] hover:text-white'
+                          }`}
+                        >
+                          {fm}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </PropertyRow>
+
+                {(style.backgroundFillMode || 'solid') === 'solid' ? (
+                  <PropertyRow label="Box Color">
+                    <div className="flex-1 flex justify-end">
+                      <input
+                        type="color"
+                        value={style.backgroundColor}
+                        onChange={(e) => updateText({ backgroundColor: e.target.value })}
+                        className="w-8 h-6 rounded border border-[#322d4c] bg-transparent cursor-pointer"
+                      />
+                    </div>
+                  </PropertyRow>
+                ) : (
+                  <>
+                    <PropertyRow label="Grad Colors">
+                      <div className="flex-1 flex justify-end gap-1.5">
+                        <input
+                          type="color"
+                          value={style.backgroundGradientStart || '#1e1b4b'}
+                          onChange={(e) => updateText({ backgroundGradientStart: e.target.value })}
+                          className="w-8 h-6 rounded border border-[#322d4c] bg-transparent cursor-pointer"
+                          title="Gradient start color"
+                        />
+                        <input
+                          type="color"
+                          value={style.backgroundGradientEnd || '#7c3aed'}
+                          onChange={(e) => updateText({ backgroundGradientEnd: e.target.value })}
+                          className="w-8 h-6 rounded border border-[#322d4c] bg-transparent cursor-pointer"
+                          title="Gradient end color"
+                        />
+                      </div>
+                    </PropertyRow>
+                    <PropertySliderRow
+                      label="Grad Angle"
+                      value={style.backgroundGradientAngle ?? 135}
+                      min={0}
+                      max={360}
+                      step={5}
+                      suffix="°"
+                      onChange={(v) => updateText({ backgroundGradientAngle: v })}
+                    />
+                  </>
+                )}
+
+                {(style.backgroundMode || 'box') === 'poster' && (
+                  <>
+                    <PropertyRow label="Accent Bar">
+                      <div className="flex-1 flex justify-end">
+                        <input
+                          type="color"
+                          value={style.backgroundAccentColor || '#ec4899'}
+                          onChange={(e) => updateText({ backgroundAccentColor: e.target.value })}
+                          className="w-8 h-6 rounded border border-[#322d4c] bg-transparent cursor-pointer"
+                        />
+                      </div>
+                    </PropertyRow>
+                    <PropertySliderRow
+                      label="Min Width"
+                      value={style.backgroundMinWidthPct ?? 60}
+                      min={10}
+                      max={100}
+                      step={2}
+                      suffix="%"
+                      onChange={(v) => updateText({ backgroundMinWidthPct: v })}
+                    />
+                  </>
+                )}
+
+                <label className="flex items-center justify-between text-[11px] text-[#b8b3d4] cursor-pointer">
+                  <span>Poster Shadow</span>
+                  <input
+                    type="checkbox"
+                    checked={Boolean(style.backgroundShadow)}
+                    onChange={(e) => updateText({ backgroundShadow: e.target.checked })}
+                    className="accent-[#7c3aed]"
+                  />
+                </label>
+
+                <PropertyRow label="Border">
+                  <div className="flex-1 flex items-center justify-end gap-1.5">
+                    <input
+                      type="color"
+                      value={style.backgroundBorderColor || '#a78bfa'}
+                      onChange={(e) => updateText({ backgroundBorderColor: e.target.value })}
+                      className="w-7 h-6 rounded border border-[#322d4c] bg-transparent cursor-pointer"
+                    />
+                    <input
+                      type="number"
+                      min={0}
+                      max={20}
+                      value={style.backgroundBorderWidth ?? 0}
+                      onChange={(e) =>
+                        updateText({
+                          backgroundBorderWidth: Math.max(0, Math.min(20, Number(e.target.value) || 0)),
+                        })
+                      }
+                      className="w-14 bg-[#1a1829] border border-[#322d4c] rounded px-1.5 py-0.5 text-[10px] font-mono text-white text-right outline-none"
+                    />
+                    <span className="text-[10px] text-[#8e87b0]">px</span>
+                  </div>
+                </PropertyRow>
+
                 <PropertySliderRow
                   label="BG Opacity"
                   value={Math.round(valOf('backgroundOpacity') * 100)}

@@ -25,8 +25,8 @@ interface CacheEntry {
 }
 
 const MAX_MB_BY_TIER = {
-  ultra_low: 8,
-  low: 20,
+  ultra_low: 4,
+  low: 12,
   balanced: 48,
 } as const;
 
@@ -87,6 +87,55 @@ export function isFrameExpensiveToRender(project: ProjectData, time: number): bo
   return false;
 }
 
+export function hasActiveLiveVideoClip(project: ProjectData, time: number): boolean {
+  for (let i = 0; i < project.clips.length; i++) {
+    const c = project.clips[i];
+    if (c.kind === 'video' && !c.freezeFrame && time >= c.startTime && time <= c.startTime + c.duration) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function fastClipSignature(c: TimelineClip): string {
+  const tr = c.transform;
+  const ef = c.effects;
+  const ts = c.textStyle;
+  let kfSig = '';
+  for (const k in c.keyframes) {
+    const arr = c.keyframes[k as keyof typeof c.keyframes];
+    if (arr && arr.length > 0) {
+      kfSig += `${k}:${arr.length}:${arr[0].time}:${arr[0].value}:${arr[arr.length - 1].value};`;
+    }
+  }
+  const animIn = c.animIn ? `${c.animIn.type}:${c.animIn.duration}` : '';
+  const animOut = c.animOut ? `${c.animOut.type}:${c.animOut.duration}` : '';
+  const animCombo = c.animCombo ? `${c.animCombo.type}:${c.animCombo.duration}` : '';
+  return [
+    c.id,
+    c.trackId,
+    c.mediaId || '',
+    c.startTime.toFixed(2),
+    c.duration.toFixed(2),
+    c.sourceStart.toFixed(2),
+    c.speed.toFixed(2),
+    c.reversed ? 'r' : 'f',
+    c.freezeFrame ? 'z' : 'p',
+    tr.positionX, tr.positionY, tr.scaleX, tr.scaleY, tr.rotation, tr.opacity,
+    tr.flipH ? 1 : 0, tr.flipV ? 1 : 0,
+    tr.cropX, tr.cropY, tr.cropWidth, tr.cropHeight,
+    tr.cornerRadius ?? 0, tr.border?.enabled ? `${tr.border.color}:${tr.border.width}` : '',
+    c.maskType || '',
+    ef.brightness, ef.contrast, ef.saturation, ef.exposure, ef.temperature, ef.tint,
+    ef.grayscale, ef.blur, ef.vignette, ef.chromaKeyEnabled ? `${ef.chromaKeyColor}:${ef.chromaKeyTolerance}` : '',
+    c.transitionIn.type, c.transitionIn.duration,
+    c.transitionOut.type, c.transitionOut.duration,
+    animIn, animOut, animCombo,
+    ts ? `${ts.text}|${ts.fontFamily}|${ts.fontSize}|${ts.color}|${ts.backgroundEnabled ? ts.backgroundMode || 'box' : ''}|${ts.backgroundColor}|${ts.backgroundOpacity}|${ts.strokeWidth}|${ts.animation}` : '',
+    kfSig,
+  ].join(',');
+}
+
 function buildBucketSignature(
   project: ProjectData,
   time: number,
@@ -109,26 +158,7 @@ function buildBucketSignature(
     time.toFixed(3),
   ];
   for (let i = 0; i < active.length; i++) {
-    const c = active[i];
-    parts.push(
-      c.id,
-      c.trackId,
-      c.mediaId || '',
-      c.startTime.toFixed(2),
-      c.duration.toFixed(2),
-      c.sourceStart.toFixed(2),
-      c.speed.toFixed(2),
-      c.reversed ? 'r' : 'f',
-      c.freezeFrame ? 'z' : 'p',
-      JSON.stringify(c.transform),
-      JSON.stringify(c.effects),
-      c.transitionIn.type,
-      String(c.transitionIn.duration),
-      c.transitionOut.type,
-      String(c.transitionOut.duration),
-      c.textStyle ? JSON.stringify(c.textStyle) : '',
-      JSON.stringify(c.keyframes)
-    );
+    parts.push(fastClipSignature(active[i]));
   }
   return { key: `${width}x${height}_${fnv1aHash(parts.join('|'))}`, clipIds };
 }
@@ -219,9 +249,14 @@ class BackgroundRenderCache {
     project: ProjectData,
     time: number,
     width: number,
-    height: number
+    height: number,
+    isPlaying = false
   ): HTMLCanvasElement | null {
     if (!this.enabled) return null;
+    // Never serve a frozen composite frame over an active playing video clip
+    if (isPlaying && hasActiveLiveVideoClip(project, time)) {
+      return null;
+    }
     const { bucketTime } = this.getBucketTime(time);
     const { key } = buildBucketSignature(project, bucketTime, width, height);
     const hit = this.entries.get(key);

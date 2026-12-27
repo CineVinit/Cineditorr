@@ -25,7 +25,7 @@
         "closable": true,
         "center": true,
         "backgroundColor": "#0b0a12",
-        "additionalBrowserArgs": "--disable-features=msWebOOUI,msPdfOOUI,Translate --disable-background-timer-throttling"
+        "additionalBrowserArgs": "--ignore-gpu-blocklist --enable-gpu-rasterization --enable-zero-copy --disable-features=msWebOOUI,msPdfOOUI,Translate,CalculateNativeWinOcclusion --disable-background-timer-throttling --autoplay-policy=no-user-gesture-required"
       }
     ],
     "security": {
@@ -44,6 +44,10 @@
       "icons/128x128.png",
       "icons/128x128@2x.png",
       "icons/icon.ico"
+    ],
+    "resources": [
+      "bin/ffmpeg.exe",
+      "bin/ffprobe.exe"
     ],
     "shortDescription": "Lightweight multi-track video editor",
     "longDescription": "CineEditor is a lightweight, dark-mode multi-track video editor optimized for low-end Windows PCs with real-time preview, keyframes, live cropping, rounded corners, custom export resolutions, and proxy editing.",

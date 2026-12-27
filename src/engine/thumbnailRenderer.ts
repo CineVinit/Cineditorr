@@ -293,10 +293,23 @@ function measureTextLayer(
     }
     if (lw > maxLineW) maxLineW = lw;
   }
-  const totalH = Math.max(fontPx, lines.length * linePx);
+  let totalH = Math.max(fontPx, lines.length * linePx);
+  const curveVal = clamp(layer.curve ?? 0, -100, 100);
+  if (Math.abs(curveVal) >= 2 && maxLineW > 1) {
+    const sweep = (Math.abs(curveVal) / 100) * Math.PI * 0.95;
+    const radius = maxLineW / Math.max(0.02, sweep);
+    const sag = radius * (1 - Math.cos(sweep / 2));
+    totalH += Math.min(sag, maxLineW * 0.6);
+  }
+  const bgMode = layer.backgroundMode || 'box';
   const padX = layer.backgroundEnabled ? fontPx * (layer.backgroundPaddingX ?? 0.4) * 2 : 0;
   const padY = layer.backgroundEnabled ? fontPx * (layer.backgroundPaddingY ?? 0.18) * 2 : 0;
-  return { width: maxLineW + padX, height: totalH + padY, lines, fontPx, letterPx, linePx };
+  let width = maxLineW + padX;
+  if (layer.backgroundEnabled && bgMode === 'poster' && (layer.backgroundMinWidthPct ?? 0) > 0) {
+    const minW = (clamp(layer.backgroundMinWidthPct || 0, 10, 100) / 100) * canvasW;
+    width = Math.max(width, minW);
+  }
+  return { width, height: totalH + padY, lines, fontPx, letterPx, linePx };
 }
 
 function drawSpacedText(
@@ -319,6 +332,50 @@ function drawSpacedText(
     else ctx.fillText(ch, cursor, y);
     cursor += ctx.measureText(ch).width + letterPx;
   }
+}
+
+function drawCurvedTextLine(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  centerX: number,
+  centerY: number,
+  letterPx: number,
+  curveAmount: number,
+  mode: 'fill' | 'stroke'
+): void {
+  if (!text) return;
+  const chars = Array.from(text);
+  const widths = chars.map((ch) => ctx.measureText(ch).width);
+  const totalWidth =
+    widths.reduce((acc, w) => acc + w, 0) + Math.max(0, chars.length - 1) * letterPx;
+  if (totalWidth < 1) return;
+
+  // Map curveAmount (-100..100) to total arc sweep in radians (up to ~180°)
+  const sweep = (clamp(curveAmount, -100, 100) / 100) * Math.PI * 0.95;
+  if (Math.abs(sweep) < 0.02) {
+    drawSpacedText(ctx, text, centerX - totalWidth / 2, centerY, letterPx, mode);
+    return;
+  }
+
+  const radius = totalWidth / sweep; // signed: >0 arches upward (rainbow), <0 arches downward (smile)
+  const arcCenterY = centerY + radius;
+  let arcPos = -totalWidth / 2;
+
+  ctx.save();
+  ctx.textAlign = 'center';
+  for (let i = 0; i < chars.length; i++) {
+    const cw = widths[i];
+    const mid = arcPos + cw / 2;
+    const angle = mid / radius;
+    ctx.save();
+    ctx.translate(centerX, arcCenterY);
+    ctx.rotate(angle);
+    if (mode === 'stroke') ctx.strokeText(chars[i], 0, -radius);
+    else ctx.fillText(chars[i], 0, -radius);
+    ctx.restore();
+    arcPos += cw + letterPx;
+  }
+  ctx.restore();
 }
 
 export function renderThumbnailProject(
@@ -538,11 +595,69 @@ export function renderThumbnailProject(
       ctx.textAlign = 'left';
 
       if (tl.backgroundEnabled) {
-        const rgb = hexToRgb(tl.backgroundColor || '#000000');
+        const bgMode = tl.backgroundMode || 'box';
+        const bgAlpha = clamp(tl.backgroundOpacity, 0, 1);
+        const boxW = bgMode === 'banner' ? Math.max(m.width, outWidth) : m.width;
+        const boxH = m.height;
+        const boxX = -boxW / 2;
+        const boxY = -boxH / 2;
+        const radius =
+          bgMode === 'pill'
+            ? boxH / 2
+            : bgMode === 'banner'
+            ? 0
+            : (tl.backgroundRadius ?? 10) * refScale;
+
         ctx.save();
-        ctx.fillStyle = `rgba(${rgb.r},${rgb.g},${rgb.b},${clamp(tl.backgroundOpacity, 0, 1)})`;
-        traceRoundedBox(ctx, -m.width / 2, -m.height / 2, m.width, m.height, tl.backgroundRadius * refScale);
+        if (tl.backgroundShadow) {
+          ctx.shadowColor = 'rgba(0,0,0,0.55)';
+          ctx.shadowBlur = Math.max(12, 26 * refScale);
+          ctx.shadowOffsetX = 0;
+          ctx.shadowOffsetY = Math.max(4, 10 * refScale);
+        }
+
+        ctx.globalAlpha *= bgAlpha;
+        if ((tl.backgroundFillMode || 'solid') === 'gradient') {
+          ctx.fillStyle = buildLinearGradient(
+            ctx,
+            boxX,
+            boxY,
+            boxW,
+            boxH,
+            tl.backgroundGradientAngle ?? 135,
+            tl.backgroundGradientStart || '#1e1b4b',
+            tl.backgroundGradientEnd || '#7c3aed'
+          );
+        } else {
+          const rgb = hexToRgb(tl.backgroundColor || '#000000');
+          ctx.fillStyle = `rgb(${rgb.r},${rgb.g},${rgb.b})`;
+        }
+
+        traceRoundedBox(ctx, boxX, boxY, boxW, boxH, radius);
         ctx.fill();
+
+        // Clear shadow before border/accent bar
+        ctx.shadowColor = 'transparent';
+        ctx.shadowBlur = 0;
+        ctx.shadowOffsetX = 0;
+        ctx.shadowOffsetY = 0;
+
+        if (bgMode === 'poster') {
+          const barW = Math.max(6, Math.round(10 * refScale));
+          ctx.save();
+          traceRoundedBox(ctx, boxX, boxY, boxW, boxH, radius);
+          ctx.clip();
+          ctx.fillStyle = tl.backgroundAccentColor || '#ec4899';
+          ctx.fillRect(boxX, boxY, barW, boxH);
+          ctx.restore();
+        }
+
+        if ((tl.backgroundBorderWidth ?? 0) > 0) {
+          ctx.strokeStyle = tl.backgroundBorderColor || '#a78bfa';
+          ctx.lineWidth = (tl.backgroundBorderWidth || 0) * refScale;
+          traceRoundedBox(ctx, boxX, boxY, boxW, boxH, radius);
+          ctx.stroke();
+        }
         ctx.restore();
       }
 
@@ -561,6 +676,18 @@ export function renderThumbnailProject(
             )
           : tl.color || '#ffffff';
 
+      const curveVal = clamp(tl.curve ?? 0, -100, 100);
+      const useCurve = Math.abs(curveVal) >= 2;
+      const curveOffsetY = useCurve
+        ? (() => {
+            const sweep = (curveVal / 100) * Math.PI * 0.95;
+            const maxW = Math.max(40, m.width - (tl.backgroundEnabled ? m.fontPx * (tl.backgroundPaddingX ?? 0.4) * 2 : 0));
+            const r = maxW / sweep;
+            const sag = r * (1 - Math.cos(Math.abs(sweep) / 2));
+            return -sag * 0.4;
+          })()
+        : 0;
+
       if (tl.glowEnabled) {
         ctx.save();
         ctx.shadowColor = tl.glowColor || '#a855f7';
@@ -569,10 +696,15 @@ export function renderThumbnailProject(
         ctx.shadowOffsetY = 0;
         ctx.fillStyle = fillStyle;
         m.lines.forEach((line, i) => {
-          let lw = ctx.measureText(line).width;
-          if (line.length > 1 && Math.abs(m.letterPx) > 0.05) lw += (line.length - 1) * m.letterPx;
-          const x = tl.align === 'left' ? -m.width / 2 + (tl.backgroundEnabled ? m.fontPx * tl.backgroundPaddingX : 0) : tl.align === 'right' ? m.width / 2 - lw - (tl.backgroundEnabled ? m.fontPx * tl.backgroundPaddingX : 0) : -lw / 2;
-          drawSpacedText(ctx, line, x, startY + i * m.linePx, m.letterPx, 'fill');
+          const y = startY + i * m.linePx + curveOffsetY;
+          if (useCurve) {
+            drawCurvedTextLine(ctx, line, 0, y, m.letterPx, curveVal, 'fill');
+          } else {
+            let lw = ctx.measureText(line).width;
+            if (line.length > 1 && Math.abs(m.letterPx) > 0.05) lw += (line.length - 1) * m.letterPx;
+            const x = tl.align === 'left' ? -m.width / 2 + (tl.backgroundEnabled ? m.fontPx * tl.backgroundPaddingX : 0) : tl.align === 'right' ? m.width / 2 - lw - (tl.backgroundEnabled ? m.fontPx * tl.backgroundPaddingX : 0) : -lw / 2;
+            drawSpacedText(ctx, line, x, y, m.letterPx, 'fill');
+          }
         });
         ctx.restore();
       }
@@ -587,7 +719,7 @@ export function renderThumbnailProject(
             : tl.align === 'right'
             ? m.width / 2 - lw - padX
             : -lw / 2;
-        const y = startY + i * m.linePx;
+        const y = startY + i * m.linePx + curveOffsetY;
 
         if (tl.strokeEnabled && tl.strokeWidth > 0) {
           ctx.save();
@@ -595,11 +727,19 @@ export function renderThumbnailProject(
           ctx.miterLimit = 2;
           ctx.strokeStyle = tl.strokeColor || '#000000';
           ctx.lineWidth = tl.strokeWidth * refScale;
-          drawSpacedText(ctx, line, x, y, m.letterPx, 'stroke');
+          if (useCurve) {
+            drawCurvedTextLine(ctx, line, 0, y, m.letterPx, curveVal, 'stroke');
+          } else {
+            drawSpacedText(ctx, line, x, y, m.letterPx, 'stroke');
+          }
           ctx.restore();
         }
         ctx.fillStyle = fillStyle;
-        drawSpacedText(ctx, line, x, y, m.letterPx, 'fill');
+        if (useCurve) {
+          drawCurvedTextLine(ctx, line, 0, y, m.letterPx, curveVal, 'fill');
+        } else {
+          drawSpacedText(ctx, line, x, y, m.letterPx, 'fill');
+        }
       });
 
       bounds.push({

@@ -40,6 +40,7 @@ import {
   defaultThumbnailBorder,
   defaultThumbnailCrop,
   defaultThumbnailShadow,
+  matchThumbnailDimensionsToFrame,
   THUMBNAIL_PRESETS,
   ThumbnailExportFormat,
   ThumbnailFitMode,
@@ -130,12 +131,21 @@ export const ThumbnailMakerModal: React.FC<ThumbnailMakerModalProps> = ({
 }) => {
   const [thumb, setThumb] = useState<ThumbnailProject>(() => {
     const base = createDefaultThumbnailProject(`${project.name || 'Video'} Thumbnail`);
-    if (initialFrame?.previewUrl) {
-      base.background.mode = 'image';
-      base.background.imageSrc = initialFrame.previewUrl;
+    if (initialFrame) {
+      if (initialFrame.width > 0 && initialFrame.height > 0) {
+        const matched = matchThumbnailDimensionsToFrame(initialFrame.width, initialFrame.height);
+        base.preset = matched.preset;
+        base.width = matched.width;
+        base.height = matched.height;
+      }
+      if (initialFrame.previewUrl) {
+        base.background.mode = 'image';
+        base.background.imageSrc = initialFrame.previewUrl;
+      }
     }
     return base;
   });
+  const [matchFrameRatio, setMatchFrameRatio] = useState(true);
   const [past, setPast] = useState<ThumbnailProject[]>([]);
   const [future, setFuture] = useState<ThumbnailProject[]>([]);
   const [selectedLayerId, setSelectedLayerId] = useState<string | null>(null);
@@ -317,44 +327,58 @@ export const ThumbnailMakerModal: React.FC<ThumbnailMakerModalProps> = ({
     [commit]
   );
 
-  const addTextLayer = () => {
+  const addTextLayer = (preset: 'plain' | 'poster' | 'subtitle' = 'plain') => {
+    const isPoster = preset === 'poster';
+    const isSub = preset === 'subtitle';
     const layer: ThumbnailTextLayer = {
       id: uid('tl'),
-      name: `Text ${thumb.layers.filter((l) => l.kind === 'text').length + 1}`,
+      name: isPoster
+        ? `Poster ${thumb.layers.filter((l) => l.kind === 'text').length + 1}`
+        : `Text ${thumb.layers.filter((l) => l.kind === 'text').length + 1}`,
       kind: 'text',
       visible: true,
       locked: false,
       opacity: 1,
       x: 0,
-      y: 0,
+      y: isSub ? 32 : 0,
       scale: 1,
       rotation: 0,
       flipH: false,
       flipV: false,
-      shadow: defaultThumbnailShadow(true),
-      text: 'YOUR TITLE',
-      fontFamily: 'Bebas Neue',
-      fontSize: 108,
+      shadow: defaultThumbnailShadow(!isPoster),
+      text: isPoster ? 'POSTER HEADLINE' : isSub ? 'Subtitle Line' : 'New Text',
+      fontFamily: isPoster ? 'Bebas Neue' : 'Plus Jakarta Sans',
+      fontSize: isPoster ? 92 : isSub ? 56 : 84,
       fontWeight: 700,
       fontStyle: 'normal',
       align: 'center',
-      letterSpacing: 2,
-      lineHeight: 1.04,
-      textTransform: 'uppercase',
+      letterSpacing: isPoster ? 2 : 0,
+      lineHeight: 1.06,
+      textTransform: isPoster ? 'uppercase' : 'none',
       color: '#ffffff',
       fillMode: 'solid',
       gradientStart: '#ffffff',
       gradientEnd: '#a855f7',
       gradientAngle: 90,
-      strokeEnabled: true,
+      strokeEnabled: !isPoster,
       strokeColor: '#000000',
-      strokeWidth: 8,
-      backgroundEnabled: false,
-      backgroundColor: '#7c3aed',
+      strokeWidth: isSub ? 4 : 6,
+      backgroundEnabled: isPoster,
+      backgroundColor: '#1e1b4b',
       backgroundOpacity: 0.92,
-      backgroundPaddingX: 0.4,
-      backgroundPaddingY: 0.18,
-      backgroundRadius: 10,
+      backgroundPaddingX: isPoster ? 0.65 : 0.4,
+      backgroundPaddingY: isPoster ? 0.32 : 0.18,
+      backgroundRadius: isPoster ? 18 : 10,
+      backgroundMode: isPoster ? 'poster' : 'box',
+      backgroundFillMode: isPoster ? 'gradient' : 'solid',
+      backgroundGradientStart: '#1e1b4b',
+      backgroundGradientEnd: '#7c3aed',
+      backgroundGradientAngle: 135,
+      backgroundAccentColor: '#ec4899',
+      backgroundShadow: isPoster,
+      backgroundBorderColor: '#a78bfa',
+      backgroundBorderWidth: 0,
+      backgroundMinWidthPct: isPoster ? 64 : 0,
       glowEnabled: false,
       glowColor: '#a855f7',
       glowBlur: 20,
@@ -433,13 +457,29 @@ export const ThumbnailMakerModal: React.FC<ThumbnailMakerModalProps> = ({
         timestamp: frame.timestamp,
         mediaName: frame.sourceName,
       });
+      setStatusMsg('Added captured frame as layer.');
     } else {
-      commit((prev) => ({
-        ...prev,
-        background: { ...prev.background, mode: 'image', imageSrc: dataUrl },
-      }));
+      let ratioMsg = '';
+      commit((prev) => {
+        if (matchFrameRatio && frame.width > 0 && frame.height > 0) {
+          const matched = matchThumbnailDimensionsToFrame(frame.width, frame.height);
+          lockedRatioRef.current = matched.width / Math.max(1, matched.height);
+          ratioMsg = ` (${matched.width}×${matched.height})`;
+          return {
+            ...prev,
+            preset: matched.preset,
+            width: matched.width,
+            height: matched.height,
+            background: { ...prev.background, mode: 'image', imageSrc: dataUrl },
+          };
+        }
+        return {
+          ...prev,
+          background: { ...prev.background, mode: 'image', imageSrc: dataUrl },
+        };
+      });
+      setStatusMsg(`Applied frame as thumbnail background${ratioMsg}.`);
     }
-    setStatusMsg(asLayer ? 'Added captured frame as layer.' : 'Applied frame as thumbnail background.');
   };
 
   const captureFromVideoSource = async (asLayer: boolean) => {
@@ -741,6 +781,7 @@ export const ThumbnailMakerModal: React.FC<ThumbnailMakerModalProps> = ({
               <option value="youtube">YouTube (1280×720)</option>
               <option value="fullhd">Full HD (1920×1080)</option>
               <option value="square">Square (1080×1080)</option>
+              <option value="portrait45">Portrait 4:5 (1080×1350)</option>
               <option value="vertical">Vertical (1080×1920)</option>
               <option value="custom">Custom ({thumb.width}×{thumb.height})</option>
             </select>
@@ -966,6 +1007,15 @@ export const ThumbnailMakerModal: React.FC<ThumbnailMakerModalProps> = ({
                   )}
 
                   <div className="space-y-1.5">
+                    <label className="flex items-center justify-between text-[10px] text-[#b8b3d4] cursor-pointer px-0.5">
+                      <span>Match Frame Aspect Ratio (9:16, 1:1...)</span>
+                      <input
+                        type="checkbox"
+                        checked={matchFrameRatio}
+                        onChange={(e) => setMatchFrameRatio(e.target.checked)}
+                        className="accent-[#7c3aed]"
+                      />
+                    </label>
                     <button
                       disabled={busy || (allVideos.length === 0 && project.clips.length === 0)}
                       onClick={() => void captureFromVideoSource(false)}
@@ -1047,13 +1097,34 @@ export const ThumbnailMakerModal: React.FC<ThumbnailMakerModalProps> = ({
 
               {leftTab === 'add' && (
                 <div className="space-y-3">
-                  <button
-                    onClick={addTextLayer}
-                    className="w-full flex items-center justify-center gap-2 py-2 rounded-md bg-[#7c3aed] hover:bg-[#8b5cf6] text-[12px] font-semibold text-white"
-                  >
-                    <Type className="w-4 h-4" />
-                    <span>Add Text Layer</span>
-                  </button>
+                  <div className="space-y-1.5">
+                    <span className="text-[10px] font-semibold uppercase tracking-wider text-[#8e87b0]">
+                      Typography Studio
+                    </span>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <button
+                        onClick={() => addTextLayer('plain')}
+                        className="flex items-center justify-center gap-1.5 py-2 rounded-md bg-[#7c3aed] hover:bg-[#8b5cf6] text-[11px] font-semibold text-white"
+                      >
+                        <Type className="w-3.5 h-3.5" />
+                        <span>+ New Text</span>
+                      </button>
+                      <button
+                        onClick={() => addTextLayer('poster')}
+                        className="flex items-center justify-center gap-1.5 py-2 rounded-md bg-[#231a3d] hover:bg-[#312456] border border-[#7c3aed]/60 text-[11px] font-semibold text-[#ede9fe]"
+                      >
+                        <Type className="w-3.5 h-3.5 text-[#f472b6]" />
+                        <span>Poster Card</span>
+                      </button>
+                    </div>
+                    <button
+                      onClick={() => addTextLayer('subtitle')}
+                      className="w-full flex items-center justify-center gap-1.5 py-1.5 rounded-md bg-[#1b192b] hover:bg-[#28243d] border border-[#2d2945] text-[11px] text-[#e4e0f5]"
+                    >
+                      <Type className="w-3 h-3 text-[#a78bfa]" />
+                      <span>Add Subtitle Line</span>
+                    </button>
+                  </div>
                   <button
                     onClick={() => imgUploadRef.current?.click()}
                     className="w-full flex items-center justify-center gap-2 py-2 rounded-md bg-[#232037] hover:bg-[#2f2b49] border border-[#353054] text-[12px] font-medium text-white"
@@ -1281,6 +1352,7 @@ export const ThumbnailMakerModal: React.FC<ThumbnailMakerModalProps> = ({
                 <div className="flex items-center justify-between">
                   <span className="font-semibold text-white text-[12px] truncate">{selectedLayer.name}</span>
                   <div className="flex gap-1">
+                    <button onClick={() => duplicateLayer(selectedLayer.id)} className="p-1 rounded bg-[#1b192b] hover:bg-[#28243d]" title="Duplicate layer"><Copy className="w-3 h-3" /></button>
                     <button onClick={() => updateLayer(selectedLayer.id, (l) => ({ ...l, flipH: !l.flipH }), true)} className="p-1 rounded bg-[#1b192b] hover:bg-[#28243d]" title="Flip Horizontal"><FlipHorizontal className="w-3 h-3" /></button>
                     <button onClick={() => updateLayer(selectedLayer.id, (l) => ({ ...l, flipV: !l.flipV }), true)} className="p-1 rounded bg-[#1b192b] hover:bg-[#28243d]" title="Flip Vertical"><FlipVertical className="w-3 h-3" /></button>
                     <button onClick={() => deleteLayer(selectedLayer.id)} className="p-1 rounded bg-[#2d1822] text-[#fda4af]" title="Delete layer"><Trash2 className="w-3 h-3" /></button>
@@ -1351,7 +1423,48 @@ export const ThumbnailMakerModal: React.FC<ThumbnailMakerModalProps> = ({
                       </div>
                       <SliderRow label="Font Size" value={Math.round(tl.fontSize)} min={16} max={240} unit="px" onChange={(v) => updateLayer(tl.id, (l) => ({ ...(l as ThumbnailTextLayer), fontSize: v }))} />
                       <SliderRow label="Letter Spacing" value={tl.letterSpacing} min={-4} max={24} unit="px" onChange={(v) => updateLayer(tl.id, (l) => ({ ...(l as ThumbnailTextLayer), letterSpacing: v }))} />
-                      <div className="flex items-center justify-between">
+                      <SliderRow label="Line Height" value={Number((tl.lineHeight || 1.06).toFixed(2))} min={0.8} max={2.2} onChange={(v) => updateLayer(tl.id, (l) => ({ ...(l as ThumbnailTextLayer), lineHeight: v }))} />
+                      <SliderRow label="Text Curve" value={Math.round(tl.curve ?? 0)} min={-100} max={100} unit="%" onChange={(v) => updateLayer(tl.id, (l) => ({ ...(l as ThumbnailTextLayer), curve: v }))} />
+
+                      {/* Quick 9-Point Placement */}
+                      <div className="pt-1.5 border-t border-[#252238] space-y-1">
+                        <span className="text-[10px] text-[#9e96c2] block">9-Point Placement</span>
+                        <div className="grid grid-cols-3 gap-1">
+                          {[
+                            { label: 'TL', x: -30, y: -34, align: 'left' as const },
+                            { label: 'T', x: 0, y: -34, align: 'center' as const },
+                            { label: 'TR', x: 30, y: -34, align: 'right' as const },
+                            { label: 'L', x: -30, y: 0, align: 'left' as const },
+                            { label: 'C', x: 0, y: 0, align: 'center' as const },
+                            { label: 'R', x: 30, y: 0, align: 'right' as const },
+                            { label: 'BL', x: -30, y: 34, align: 'left' as const },
+                            { label: 'B', x: 0, y: 34, align: 'center' as const },
+                            { label: 'BR', x: 30, y: 34, align: 'right' as const },
+                          ].map((pt) => (
+                            <button
+                              key={pt.label}
+                              type="button"
+                              onClick={() =>
+                                updateLayer(
+                                  tl.id,
+                                  (l) => ({
+                                    ...(l as ThumbnailTextLayer),
+                                    x: pt.x,
+                                    y: pt.y,
+                                    align: pt.align,
+                                  }),
+                                  true
+                                )
+                              }
+                              className="py-1 rounded bg-[#1b192b] hover:bg-[#2a2544] border border-[#2d2945] text-[10px] text-[#d4cff0]"
+                            >
+                              {pt.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div className="flex items-center justify-between pt-1.5 border-t border-[#252238]">
                         <span className="text-[#9e96c2]">Fill Mode</span>
                         <div className="flex gap-1">
                           {(['solid', 'gradient'] as const).map((fm) => (
@@ -1380,14 +1493,106 @@ export const ThumbnailMakerModal: React.FC<ThumbnailMakerModalProps> = ({
                       {tl.strokeEnabled && (
                         <SliderRow label="Outline Width" value={tl.strokeWidth} min={1} max={32} unit="px" onChange={(v) => updateLayer(tl.id, (l) => ({ ...(l as ThumbnailTextLayer), strokeWidth: v }))} />
                       )}
-                      <label className="flex items-center justify-between">
-                        <span className="flex items-center gap-1.5"><input type="checkbox" checked={tl.backgroundEnabled} onChange={(e) => updateLayer(tl.id, (l) => ({ ...(l as ThumbnailTextLayer), backgroundEnabled: e.target.checked }), true)} className="accent-[#7c3aed]" /> Text Box</span>
-                        <input type="color" value={tl.backgroundColor} onChange={(e) => updateLayer(tl.id, (l) => ({ ...(l as ThumbnailTextLayer), backgroundColor: e.target.value }))} />
-                      </label>
-                      <label className="flex items-center justify-between">
+
+                      {/* Poster Background / Card Controls */}
+                      <div className="pt-2 border-t border-[#252238] space-y-2">
+                        <label className="flex items-center justify-between cursor-pointer">
+                          <span className="flex items-center gap-1.5 font-medium text-[#e4e0f5]">
+                            <input
+                              type="checkbox"
+                              checked={tl.backgroundEnabled}
+                              onChange={(e) => updateLayer(tl.id, (l) => ({ ...(l as ThumbnailTextLayer), backgroundEnabled: e.target.checked }), true)}
+                              className="accent-[#7c3aed]"
+                            />
+                            Poster Background
+                          </span>
+                          {tl.backgroundEnabled && (tl.backgroundFillMode || 'solid') === 'solid' && (
+                            <input type="color" value={tl.backgroundColor} onChange={(e) => updateLayer(tl.id, (l) => ({ ...(l as ThumbnailTextLayer), backgroundColor: e.target.value }))} />
+                          )}
+                        </label>
+                        {tl.backgroundEnabled && (
+                          <div className="space-y-2">
+                            <div className="grid grid-cols-4 gap-0.5 bg-[#1a1829] border border-[#2d2945] rounded p-0.5 text-[10px]">
+                              {(['box', 'banner', 'pill', 'poster'] as const).map((bm) => (
+                                <button
+                                  key={bm}
+                                  type="button"
+                                  onClick={() => updateLayer(tl.id, (l) => ({ ...(l as ThumbnailTextLayer), backgroundMode: bm }), true)}
+                                  className={`py-0.5 rounded capitalize ${(tl.backgroundMode || 'box') === bm ? 'bg-[#7c3aed] text-white' : 'text-[#9e96c2]'}`}
+                                >
+                                  {bm}
+                                </button>
+                              ))}
+                            </div>
+                            <div className="flex items-center justify-between">
+                              <span className="text-[#9e96c2]">BG Fill</span>
+                              <div className="flex gap-1">
+                                {(['solid', 'gradient'] as const).map((bfm) => (
+                                  <button
+                                    key={bfm}
+                                    type="button"
+                                    onClick={() => updateLayer(tl.id, (l) => ({ ...(l as ThumbnailTextLayer), backgroundFillMode: bfm }), true)}
+                                    className={`px-2 py-0.5 rounded capitalize border text-[10px] ${(tl.backgroundFillMode || 'solid') === bfm ? 'bg-[#7c3aed] border-[#9333ea] text-white' : 'bg-[#1b192b] border-[#2d2945] text-[#cfc9e8]'}`}
+                                  >
+                                    {bfm}
+                                  </button>
+                                ))}
+                              </div>
+                            </div>
+                            {(tl.backgroundFillMode || 'solid') === 'gradient' && (
+                              <>
+                                <div className="flex items-center justify-between">
+                                  <span className="text-[#9e96c2]">BG Gradient</span>
+                                  <div className="flex gap-1">
+                                    <input type="color" value={tl.backgroundGradientStart || '#1e1b4b'} onChange={(e) => updateLayer(tl.id, (l) => ({ ...(l as ThumbnailTextLayer), backgroundGradientStart: e.target.value }))} />
+                                    <input type="color" value={tl.backgroundGradientEnd || '#7c3aed'} onChange={(e) => updateLayer(tl.id, (l) => ({ ...(l as ThumbnailTextLayer), backgroundGradientEnd: e.target.value }))} />
+                                  </div>
+                                </div>
+                                <SliderRow label="BG Angle" value={tl.backgroundGradientAngle ?? 135} min={0} max={360} unit="°" onChange={(v) => updateLayer(tl.id, (l) => ({ ...(l as ThumbnailTextLayer), backgroundGradientAngle: v }))} />
+                              </>
+                            )}
+                            {(tl.backgroundMode || 'box') === 'poster' && (
+                              <>
+                                <label className="flex items-center justify-between">
+                                  <span className="text-[#9e96c2]">Accent Bar</span>
+                                  <input type="color" value={tl.backgroundAccentColor || '#ec4899'} onChange={(e) => updateLayer(tl.id, (l) => ({ ...(l as ThumbnailTextLayer), backgroundAccentColor: e.target.value }))} />
+                                </label>
+                                <SliderRow label="Min Width" value={tl.backgroundMinWidthPct ?? 60} min={10} max={100} unit="%" onChange={(v) => updateLayer(tl.id, (l) => ({ ...(l as ThumbnailTextLayer), backgroundMinWidthPct: v }))} />
+                              </>
+                            )}
+                            <label className="flex items-center justify-between cursor-pointer text-[#b8b3d4]">
+                              <span>Card Shadow</span>
+                              <input type="checkbox" checked={Boolean(tl.backgroundShadow)} onChange={(e) => updateLayer(tl.id, (l) => ({ ...(l as ThumbnailTextLayer), backgroundShadow: e.target.checked }), true)} className="accent-[#7c3aed]" />
+                            </label>
+                            <div className="flex items-center justify-between">
+                              <span className="text-[#9e96c2]">Card Border</span>
+                              <div className="flex items-center gap-1.5">
+                                <input type="color" value={tl.backgroundBorderColor || '#a78bfa'} onChange={(e) => updateLayer(tl.id, (l) => ({ ...(l as ThumbnailTextLayer), backgroundBorderColor: e.target.value }))} />
+                                <input
+                                  type="number"
+                                  min={0}
+                                  max={24}
+                                  value={tl.backgroundBorderWidth ?? 0}
+                                  onChange={(e) => updateLayer(tl.id, (l) => ({ ...(l as ThumbnailTextLayer), backgroundBorderWidth: Math.max(0, Math.min(24, Number(e.target.value) || 0)) }))}
+                                  className="w-12 bg-[#1a1829] border border-[#2d2945] rounded px-1 py-0.5 text-[10px] font-mono text-white text-right"
+                                />
+                              </div>
+                            </div>
+                            <SliderRow label="BG Opacity" value={Math.round(tl.backgroundOpacity * 100)} min={0} max={100} unit="%" onChange={(v) => updateLayer(tl.id, (l) => ({ ...(l as ThumbnailTextLayer), backgroundOpacity: v / 100 }))} />
+                            <SliderRow label="Corner Radius" value={Math.round(tl.backgroundRadius)} min={0} max={48} unit="px" onChange={(v) => updateLayer(tl.id, (l) => ({ ...(l as ThumbnailTextLayer), backgroundRadius: v }))} />
+                            <SliderRow label="Padding X" value={Math.round(tl.backgroundPaddingX * 100)} min={0} max={150} unit="%" onChange={(v) => updateLayer(tl.id, (l) => ({ ...(l as ThumbnailTextLayer), backgroundPaddingX: v / 100 }))} />
+                            <SliderRow label="Padding Y" value={Math.round(tl.backgroundPaddingY * 100)} min={0} max={100} unit="%" onChange={(v) => updateLayer(tl.id, (l) => ({ ...(l as ThumbnailTextLayer), backgroundPaddingY: v / 100 }))} />
+                          </div>
+                        )}
+                      </div>
+
+                      <label className="flex items-center justify-between pt-1.5 border-t border-[#252238]">
                         <span className="flex items-center gap-1.5"><input type="checkbox" checked={tl.glowEnabled} onChange={(e) => updateLayer(tl.id, (l) => ({ ...(l as ThumbnailTextLayer), glowEnabled: e.target.checked }), true)} className="accent-[#7c3aed]" /> Glow</span>
                         <input type="color" value={tl.glowColor} onChange={(e) => updateLayer(tl.id, (l) => ({ ...(l as ThumbnailTextLayer), glowColor: e.target.value }))} />
                       </label>
+                      {tl.glowEnabled && (
+                        <SliderRow label="Glow Blur" value={Math.round(tl.glowBlur)} min={2} max={60} unit="px" onChange={(v) => updateLayer(tl.id, (l) => ({ ...(l as ThumbnailTextLayer), glowBlur: v }))} />
+                      )}
                     </div>
                   );
                 })()}

@@ -48,7 +48,7 @@ export const PERFORMANCE_BUDGETS: Record<EffectivePerformanceTier, PerformanceBu
     maxAudios: 2,
     maxImages: 16,
     maxHistory: 20,
-    uiSyncMs: 140, // ~7 Hz React UI sync during playback (canvas still runs at full FPS)
+    uiSyncMs: 220, // ~4.5 Hz React UI sync during playback (video stays at full GPU FPS)
     maxThumbCache: 24,
     chromaMaxDim: 200,
     lookaheadSec: 0.8,
@@ -63,7 +63,7 @@ export const PERFORMANCE_BUDGETS: Record<EffectivePerformanceTier, PerformanceBu
     maxAudios: 4,
     maxImages: 36,
     maxHistory: 32,
-    uiSyncMs: 100, // ~10 Hz React UI sync during playback
+    uiSyncMs: 160, // ~6 Hz React UI sync during playback (video stays at full GPU FPS)
     maxThumbCache: 48,
     chromaMaxDim: 320,
     lookaheadSec: 1.2,
@@ -78,7 +78,7 @@ export const PERFORMANCE_BUDGETS: Record<EffectivePerformanceTier, PerformanceBu
     maxAudios: 8,
     maxImages: 80,
     maxHistory: 40,
-    uiSyncMs: 66, // ~15 Hz React UI sync during playback
+    uiSyncMs: 100, // ~10 Hz React UI sync during playback (video stays at full GPU FPS)
     maxThumbCache: 90,
     chromaMaxDim: 480,
     lookaheadSec: 1.5,

@@ -18,7 +18,7 @@ const ALLOWED_MEDIA_EXTS: &[&str] = &[
 ];
 
 const ALLOWED_PROJECT_EXTS: &[&str] = &["cineproj", "json"];
-const ALLOWED_EXPORT_EXTS: &[&str] = &["mp4", "webm", "png", "jpg", "jpeg", "bmp", "webp", "srt", "vtt", "cinethumb", "json"];
+const ALLOWED_EXPORT_EXTS: &[&str] = &["mp4", "webm", "mp3", "wav", "png", "jpg", "jpeg", "bmp", "webp", "srt", "vtt", "cinethumb", "json"];
 const ALLOWED_IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "bmp", "webp"];
 const MAX_BINARY_SAVE_BYTES: usize = 64 * 1024 * 1024; // 64 MB cap for single image/project save
 
@@ -65,6 +65,7 @@ struct DesktopInfo {
     proxy_cache_dir: String,
     ffmpeg_available: bool,
     ffmpeg_version: Option<String>,
+    ffmpeg_path: Option<String>,
     ffprobe_available: bool,
 }
 
@@ -142,6 +143,7 @@ const KNOWN_CACHE_PREFIXES: &[&str] = &["ce_", "px_", "thumb_", "wf_", "df_", "p
 struct CacheConfig {
     custom_cache_dir: Option<String>,
     last_cleanup_at_sec: Option<u64>,
+    custom_ffmpeg_path: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -717,13 +719,175 @@ fn select_files_for_cleanup(
     (selected, skipped_in_use, skipped_unknown)
 }
 
-fn detect_tool_version(binary: &str) -> Option<String> {
-    let out = Command::new(binary).arg("-version").output().ok()?;
+fn tool_exe_name(tool: &str) -> String {
+    if cfg!(windows) {
+        format!("{tool}.exe")
+    } else {
+        tool.to_string()
+    }
+}
+
+fn resolve_tool_path(app: &AppHandle, tool: &str) -> PathBuf {
+    let exe_name = tool_exe_name(tool);
+    // 1. User-selected custom FFmpeg/FFprobe path saved in cache_config.json
+    let cfg = load_cache_config(app);
+    if let Some(custom) = cfg.custom_ffmpeg_path {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if p.is_file() {
+                if tool == "ffmpeg" {
+                    return p;
+                }
+                if let Some(parent) = p.parent() {
+                    let sibling = parent.join(&exe_name);
+                    if sibling.is_file() {
+                        return sibling;
+                    }
+                }
+            } else if p.is_dir() {
+                let candidate = p.join(&exe_name);
+                if candidate.is_file() {
+                    return candidate;
+                }
+            }
+        }
+    }
+
+    // 2. Bundled next to CineEditor.exe or inside bin/resources folders
+    if let Ok(current_exe) = std::env::current_exe() {
+        if let Some(exe_dir) = current_exe.parent() {
+            let exe_candidates = [
+                exe_dir.join(&exe_name),
+                exe_dir.join("bin").join(&exe_name),
+                exe_dir.join("resources").join(&exe_name),
+                exe_dir.join("resources").join("bin").join(&exe_name),
+            ];
+            for cand in exe_candidates {
+                if cand.is_file() {
+                    return cand;
+                }
+            }
+        }
+    }
+
+    // 3. Tauri bundled resource_dir()
+    if let Ok(res_dir) = app.path().resource_dir() {
+        let res_candidates = [
+            res_dir.join("bin").join(&exe_name),
+            res_dir.join(&exe_name),
+        ];
+        for cand in res_candidates {
+            if cand.is_file() {
+                return cand;
+            }
+        }
+    }
+
+    // 4. Common Windows installation folders (Winget, Chocolatey, Scoop, manual C:\ffmpeg\bin)
+    #[cfg(target_os = "windows")]
+    {
+        let mut common_dirs: Vec<PathBuf> = vec![
+            PathBuf::from(r"C:\ffmpeg\bin"),
+            PathBuf::from(r"C:\Program Files\ffmpeg\bin"),
+            PathBuf::from(r"C:\Program Files (x86)\ffmpeg\bin"),
+        ];
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            let l = PathBuf::from(local);
+            common_dirs.push(l.join("ffmpeg").join("bin"));
+            common_dirs.push(l.join("Microsoft").join("WinGet").join("Links"));
+        }
+        if let Some(profile) = std::env::var_os("USERPROFILE") {
+            common_dirs.push(PathBuf::from(profile).join("scoop").join("shims"));
+        }
+        if let Some(choco) = std::env::var_os("ChocolateyInstall") {
+            common_dirs.push(PathBuf::from(choco).join("bin"));
+        }
+        for dir in common_dirs {
+            let cand = dir.join(&exe_name);
+            if cand.is_file() {
+                return cand;
+            }
+        }
+    }
+
+    // 5. Fallback to PATH lookup
+    PathBuf::from(tool)
+}
+
+fn new_tool_command(app: &AppHandle, tool: &str) -> Command {
+    let mut cmd = Command::new(resolve_tool_path(app, tool));
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
+fn detect_tool_version(app: &AppHandle, tool: &str) -> Option<String> {
+    let out = new_tool_command(app, tool).arg("-version").output().ok()?;
     if !out.status.success() {
         return None;
     }
     let text = String::from_utf8_lossy(&out.stdout);
     text.lines().next().map(|s| s.trim().to_string())
+}
+
+#[tauri::command]
+fn set_custom_ffmpeg_path(app: AppHandle, path: Option<String>) -> Result<Option<String>, String> {
+    let mut cfg = load_cache_config(&app);
+    match path {
+        None => {
+            cfg.custom_ffmpeg_path = None;
+            save_cache_config(&app, &cfg)?;
+            Ok(None)
+        }
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                cfg.custom_ffmpeg_path = None;
+                save_cache_config(&app, &cfg)?;
+                return Ok(None);
+            }
+            let p = PathBuf::from(trimmed);
+            let resolved_exe = if p.is_file() {
+                p
+            } else if p.is_dir() {
+                let cand = p.join(tool_exe_name("ffmpeg"));
+                if !cand.is_file() {
+                    return Err("Selected folder does not contain ffmpeg executable.".into());
+                }
+                cand
+            } else {
+                return Err("Selected FFmpeg file or folder does not exist.".into());
+            };
+            // Verify it actually executes as ffmpeg
+            let mut cmd = Command::new(&resolved_exe);
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x0800_0000);
+            }
+            let out = cmd
+                .arg("-version")
+                .output()
+                .map_err(|e| format!("Could not execute selected FFmpeg: {e}"))?;
+            if !out.status.success() {
+                return Err("Selected executable did not respond cleanly to ffmpeg -version.".into());
+            }
+            let clean = resolved_exe.to_string_lossy().to_string();
+            cfg.custom_ffmpeg_path = Some(clean.clone());
+            save_cache_config(&app, &cfg)?;
+            Ok(Some(clean))
+        }
+    }
+}
+
+#[tauri::command]
+fn get_custom_ffmpeg_path(app: AppHandle) -> Option<String> {
+    load_cache_config(&app).custom_ffmpeg_path
 }
 
 fn write_atomic_utf8(target: &Path, contents: &str) -> Result<(), String> {
@@ -777,8 +941,13 @@ fn get_desktop_info(app: AppHandle) -> Result<DesktopInfo, String> {
         .app_cache_dir()
         .map_err(|e| format!("Could not resolve cache directory: {e}"))?;
     let proxy_dir = proxy_cache_root(&app)?;
-    let ffmpeg_ver = detect_tool_version("ffmpeg");
-    let ffprobe_ok = detect_tool_version("ffprobe").is_some();
+    let ffmpeg_ver = detect_tool_version(&app, "ffmpeg");
+    let ffmpeg_path = if ffmpeg_ver.is_some() {
+        Some(resolve_tool_path(&app, "ffmpeg").to_string_lossy().to_string())
+    } else {
+        None
+    };
+    let ffprobe_ok = detect_tool_version(&app, "ffprobe").is_some();
 
     Ok(DesktopInfo {
         platform: std::env::consts::OS.to_string(),
@@ -789,6 +958,7 @@ fn get_desktop_info(app: AppHandle) -> Result<DesktopInfo, String> {
         proxy_cache_dir: proxy_dir.to_string_lossy().to_string(),
         ffmpeg_available: ffmpeg_ver.is_some(),
         ffmpeg_version: ffmpeg_ver,
+        ffmpeg_path,
         ffprobe_available: ffprobe_ok,
     })
 }
@@ -1048,7 +1218,7 @@ fn delete_proxy_file(app: AppHandle, file_name: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn probe_media_ffprobe(path: String) -> Result<MediaProbeResult, String> {
+fn probe_media_ffprobe(app: AppHandle, path: String) -> Result<MediaProbeResult, String> {
     let target = PathBuf::from(&path);
     if !target.exists() || !target.is_file() {
         return Err("Media file not found.".into());
@@ -1058,7 +1228,7 @@ fn probe_media_ffprobe(path: String) -> Result<MediaProbeResult, String> {
     }
     let file_size = fs::metadata(&target).map(|m| m.len()).unwrap_or(0);
 
-    let output = Command::new("ffprobe")
+    let output = new_tool_command(&app, "ffprobe")
         .args([
             "-v",
             "quiet",
@@ -1137,8 +1307,8 @@ struct HwAccelReport {
     hw_encoders: Vec<String>,
 }
 
-fn run_ffmpeg_list(args: &[&str]) -> Option<String> {
-    let out = Command::new("ffmpeg").args(args).output().ok()?;
+fn run_ffmpeg_list(app: &AppHandle, args: &[&str]) -> Option<String> {
+    let out = new_tool_command(app, "ffmpeg").args(args).output().ok()?;
     if !out.status.success() {
         return None;
     }
@@ -1146,8 +1316,8 @@ fn run_ffmpeg_list(args: &[&str]) -> Option<String> {
 }
 
 #[tauri::command]
-fn detect_hw_accel() -> HwAccelReport {
-    let Some(hw_out) = run_ffmpeg_list(&["-hide_banner", "-hwaccels"]) else {
+fn detect_hw_accel(app: AppHandle) -> HwAccelReport {
+    let Some(hw_out) = run_ffmpeg_list(&app, &["-hide_banner", "-hwaccels"]) else {
         return HwAccelReport {
             ffmpeg_available: false,
             hwaccels: vec![],
@@ -1164,7 +1334,7 @@ fn detect_hw_accel() -> HwAccelReport {
         .collect();
 
     let mut hw_decoders = Vec::new();
-    if let Some(dec_out) = run_ffmpeg_list(&["-hide_banner", "-decoders"]) {
+    if let Some(dec_out) = run_ffmpeg_list(&app, &["-hide_banner", "-decoders"]) {
         for line in dec_out.lines() {
             let trimmed = line.trim();
             if trimmed.contains("_qsv") || trimmed.contains("_cuvid") || trimmed.contains("_d3d11") {
@@ -1176,7 +1346,7 @@ fn detect_hw_accel() -> HwAccelReport {
     }
 
     let mut hw_encoders = Vec::new();
-    if let Some(enc_out) = run_ffmpeg_list(&["-hide_banner", "-encoders"]) {
+    if let Some(enc_out) = run_ffmpeg_list(&app, &["-hide_banner", "-encoders"]) {
         for line in enc_out.lines() {
             let trimmed = line.trim();
             if trimmed.contains("_qsv")
@@ -1741,7 +1911,7 @@ fn generate_proxy_ffmpeg(
 
     // Attempt Intel Quick Sync / Media Foundation ONLY when requested and actually detected
     if mode == "auto" || mode == "hardware" {
-        let caps = detect_hw_accel();
+        let caps = detect_hw_accel(app.clone());
         if caps.ffmpeg_available && caps.hw_encoders.iter().any(|e| e == "h264_qsv" || e == "h264_mf") {
             let hw_encoder = if caps.hw_encoders.iter().any(|e| e == "h264_qsv") {
                 "h264_qsv"
@@ -1750,7 +1920,7 @@ fn generate_proxy_ffmpeg(
             };
             let hw_out_path = out_path.with_extension("mp4");
             let hw_tmp = proxy_cache_root(&app)?.join(format!(".{safe_name}.hw.tmp.mp4"));
-            if let Ok(st) = Command::new("ffmpeg")
+            if let Ok(st) = new_tool_command(&app, "ffmpeg")
                 .args(["-y", "-nostdin", "-loglevel", "error", "-i"])
                 .arg(&input)
                 .args([
@@ -1789,7 +1959,7 @@ fn generate_proxy_ffmpeg(
     }
 
     // Reliable low-end software fallback (max 2 threads, bounded mux queue, atomic rename)
-    let status = Command::new("ffmpeg")
+    let status = new_tool_command(&app, "ffmpeg")
         .args(["-y", "-nostdin", "-loglevel", "error", "-i"])
         .arg(&input)
         .args([
@@ -1835,6 +2005,7 @@ fn generate_proxy_ffmpeg(
 
 #[tauri::command]
 fn extract_frame_ffmpeg(
+    app: AppHandle,
     input_path: String,
     output_path: String,
     timestamp_sec: f64,
@@ -1877,7 +2048,7 @@ fn extract_frame_ffmpeg(
     );
     let tmp_path = output.with_file_name(tmp_name);
 
-    let mut cmd = Command::new("ffmpeg");
+    let mut cmd = new_tool_command(&app, "ffmpeg");
     // Input-side -ss performs fast keyframe-accelerated seek without decoding the whole file
     cmd.args(["-y", "-nostdin", "-loglevel", "error", "-ss", &safe_ts, "-i"])
         .arg(&input)
@@ -1981,6 +2152,7 @@ fn toggle_fullscreen(window: Window) -> Result<bool, String> {
 struct ExportCapabilitiesReport {
     ffmpeg_available: bool,
     ffmpeg_version: Option<String>,
+    ffmpeg_path: Option<String>,
     ffprobe_available: bool,
     encoders: Vec<String>,
     has_libx264: bool,
@@ -1994,13 +2166,19 @@ struct ExportCapabilitiesReport {
 }
 
 #[tauri::command]
-fn probe_export_capabilities() -> ExportCapabilitiesReport {
-    let ffmpeg_version = detect_tool_version("ffmpeg");
-    let ffprobe_available = detect_tool_version("ffprobe").is_some();
+fn probe_export_capabilities(app: AppHandle) -> ExportCapabilitiesReport {
+    let ffmpeg_version = detect_tool_version(&app, "ffmpeg");
+    let ffmpeg_path = if ffmpeg_version.is_some() {
+        Some(resolve_tool_path(&app, "ffmpeg").to_string_lossy().to_string())
+    } else {
+        None
+    };
+    let ffprobe_available = detect_tool_version(&app, "ffprobe").is_some();
     if ffmpeg_version.is_none() {
         return ExportCapabilitiesReport {
             ffmpeg_available: false,
             ffmpeg_version: None,
+            ffmpeg_path: None,
             ffprobe_available,
             encoders: vec![],
             has_libx264: false,
@@ -2015,7 +2193,7 @@ fn probe_export_capabilities() -> ExportCapabilitiesReport {
     }
 
     let mut encoders = Vec::new();
-    if let Some(enc_out) = run_ffmpeg_list(&["-hide_banner", "-encoders"]) {
+    if let Some(enc_out) = run_ffmpeg_list(&app, &["-hide_banner", "-encoders"]) {
         for line in enc_out.lines() {
             let trimmed = line.trim();
             // Format: " V..... libx264 ..." or " A..... aac ..."
@@ -2050,6 +2228,7 @@ fn probe_export_capabilities() -> ExportCapabilitiesReport {
     ExportCapabilitiesReport {
         ffmpeg_available: true,
         ffmpeg_version,
+        ffmpeg_path,
         ffprobe_available,
         has_libx264: has("libx264"),
         has_libx265: has("libx265"),
@@ -2498,6 +2677,7 @@ fn read_stderr_tail(buf: &Arc<Mutex<Vec<u8>>>) -> String {
 
 #[tauri::command]
 fn begin_ffmpeg_export(
+    app: AppHandle,
     req: FfmpegExportStartRequest,
     state: State<'_, FfmpegExportState>,
 ) -> Result<FfmpegExportStartResult, String> {
@@ -2526,7 +2706,7 @@ fn begin_ffmpeg_export(
         fs::create_dir_all(parent).map_err(|e| format!("Cannot create export folder: {e}"))?;
     }
 
-    let caps = probe_export_capabilities();
+    let caps = probe_export_capabilities(app.clone());
     let (encoder, codec_label, is_hardware) =
         select_export_encoder(&caps, &fmt, &req.video_codec, &req.encoder_preference)?;
 
@@ -2567,7 +2747,7 @@ fn begin_ffmpeg_export(
     let size_arg = format!("{}x{}", req.width, req.height);
     let fps_arg = req.fps.to_string();
 
-    let mut cmd = Command::new("ffmpeg");
+    let mut cmd = new_tool_command(&app, "ffmpeg");
     cmd.args([
         "-y",
         "-nostdin",
@@ -2862,6 +3042,7 @@ fn write_ffmpeg_frame(
 
 #[tauri::command]
 fn finish_ffmpeg_export(
+    app: AppHandle,
     session_id: String,
     state: State<'_, FfmpegExportState>,
 ) -> Result<FfmpegExportFinishResult, String> {
@@ -2930,7 +3111,7 @@ fn finish_ffmpeg_export(
     let mut probed_vcodec: Option<String> = None;
     let mut probed_acodec: Option<String> = None;
 
-    if let Ok(out) = Command::new("ffprobe")
+    if let Ok(out) = new_tool_command(&app, "ffprobe")
         .args([
             "-v",
             "error",
@@ -3032,6 +3213,18 @@ fn abort_ffmpeg_export(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(target_os = "windows")]
+    {
+        if std::env::var_os("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").is_none() {
+            // Unlock hardware video decode & zero-copy GPU compositing on older Intel HD GPUs
+            // without overriding user-supplied flags.
+            std::env::set_var(
+                "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
+                "--ignore-gpu-blocklist --enable-gpu-rasterization --enable-zero-copy --disable-features=msWebOOUI,msPdfOOUI,Translate,CalculateNativeWinOcclusion --disable-background-timer-throttling --autoplay-policy=no-user-gesture-required",
+            );
+        }
+    }
+
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(ExportState::default())
@@ -3061,6 +3254,8 @@ pub fn run() {
             write_ffmpeg_frame,
             finish_ffmpeg_export,
             abort_ffmpeg_export,
+            set_custom_ffmpeg_path,
+            get_custom_ffmpeg_path,
             list_proxy_cache,
             delete_proxy_file,
             probe_media_ffprobe,

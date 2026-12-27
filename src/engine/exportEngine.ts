@@ -469,6 +469,39 @@ async function mixTimelineAudioOffline(
   return { wavBlob: encodeAudioBufferToWavBlob(rendered), warnings };
 }
 
+/**
+ * CapRocket-inspired Audio-Only Export: mixes all active video & audio tracks
+ * offline into a clean 16-bit PCM stereo WAV file.
+ */
+export async function exportTimelineAudioOnlyWav(
+  project: ProjectData,
+  sampleRate: ExportAudioSampleRate = 48000,
+  signal?: AbortSignal
+): Promise<{ blob: Blob; filename: string; warnings: string[] }> {
+  const duration = getProjectDuration(project);
+  if (duration <= 0.05) {
+    throw new Error('Timeline is empty. Add audio or video clips before exporting audio.');
+  }
+  const ac = new AbortController();
+  const { wavBlob, warnings } = await mixTimelineAudioOffline(
+    project,
+    sampleRate,
+    duration,
+    signal ?? ac.signal
+  );
+  if (!wavBlob) {
+    throw new Error('No audible clips were found on the timeline to export.');
+  }
+  const safeName = (project.name || 'cineeditor-audio')
+    .replace(/[<>:"/\\|?*]+/g, '-')
+    .trim();
+  return {
+    blob: wavBlob,
+    filename: `${safeName || 'cineeditor-audio'}.wav`,
+    warnings,
+  };
+}
+
 function waitForVideoSeek(video: HTMLVideoElement, targetSec: number, timeoutMs = 1500): Promise<void> {
   return new Promise((resolve) => {
     const safeTarget = Math.max(

@@ -1,4 +1,4 @@
-export type ThumbnailResolutionPreset = 'youtube' | 'fullhd' | 'square' | 'vertical' | 'custom';
+export type ThumbnailResolutionPreset = 'youtube' | 'fullhd' | 'square' | 'portrait45' | 'vertical' | 'custom';
 export type ThumbnailFitMode = 'fit' | 'fill' | 'stretch';
 export type ThumbnailExportFormat = 'png' | 'jpeg' | 'webp' | 'bmp';
 export type ThumbnailShapeKind = 'rect' | 'rounded' | 'circle' | 'arrow' | 'badge' | 'triangle' | 'line';
@@ -78,6 +78,7 @@ export interface ThumbnailTextLayer extends ThumbnailLayerBase {
   align: 'left' | 'center' | 'right';
   letterSpacing: number; // px relative to 1280px reference width
   lineHeight: number; // multiplier
+  curve?: number; // -100..100 arc bend
   textTransform: 'none' | 'uppercase' | 'lowercase' | 'capitalize';
   color: string;
   fillMode: 'solid' | 'gradient';
@@ -93,6 +94,16 @@ export interface ThumbnailTextLayer extends ThumbnailLayerBase {
   backgroundPaddingX: number;
   backgroundPaddingY: number;
   backgroundRadius: number;
+  backgroundMode?: 'box' | 'banner' | 'pill' | 'poster';
+  backgroundFillMode?: 'solid' | 'gradient';
+  backgroundGradientStart?: string;
+  backgroundGradientEnd?: string;
+  backgroundGradientAngle?: number;
+  backgroundAccentColor?: string;
+  backgroundShadow?: boolean;
+  backgroundBorderColor?: string;
+  backgroundBorderWidth?: number;
+  backgroundMinWidthPct?: number;
   glowEnabled: boolean;
   glowColor: string;
   glowBlur: number;
@@ -150,6 +161,7 @@ export const THUMBNAIL_PRESETS: Record<
   youtube: { label: 'YouTube Thumbnail', width: 1280, height: 720 },
   fullhd: { label: 'Full HD', width: 1920, height: 1080 },
   square: { label: 'Square', width: 1080, height: 1080 },
+  portrait45: { label: 'Portrait 4:5', width: 1080, height: 1350 },
   vertical: { label: 'Vertical', width: 1080, height: 1920 },
 };
 
@@ -211,4 +223,49 @@ export function createDefaultThumbnailProject(name = 'Untitled Thumbnail'): Thum
     },
     layers: [],
   };
+}
+
+/**
+ * Matches a thumbnail canvas preset and dimensions to a source video frame's
+ * aspect ratio so vertical (9:16), square (1:1), 4:3, and custom frames keep
+ * their natural orientation instead of being forced into 16:9.
+ */
+export function matchThumbnailDimensionsToFrame(
+  frameW: number,
+  frameH: number
+): { preset: ThumbnailResolutionPreset; width: number; height: number } {
+  const w = Math.max(1, Number(frameW) || 1280);
+  const h = Math.max(1, Number(frameH) || 720);
+  const ratio = w / h;
+
+  if (ratio < 0.65) {
+    return { preset: 'vertical', width: 1080, height: 1920 };
+  }
+  if (ratio >= 0.72 && ratio <= 0.88) {
+    return { preset: 'portrait45', width: 1080, height: 1350 };
+  }
+  if (ratio >= 1.65 && ratio <= 1.9) {
+    return { preset: 'youtube', width: 1280, height: 720 };
+  }
+  if (ratio >= 0.9 && ratio <= 1.12) {
+    return { preset: 'square', width: 1080, height: 1080 };
+  }
+  if (ratio >= 1.25 && ratio <= 1.42) {
+    return { preset: 'custom', width: 1440, height: 1080 };
+  }
+
+  // Clamp longest side to 1280 (portrait/landscape), keep aspect ratio, even px
+  const clampEven = (n: number, min: number, max: number) => {
+    const rounded = Math.round(n / 2) * 2;
+    return Math.max(min, Math.min(max, rounded));
+  };
+
+  if (ratio < 1) {
+    const outH = 1280;
+    const outW = clampEven(outH * ratio, 64, 7680);
+    return { preset: 'custom', width: outW, height: outH };
+  }
+  const outW = 1280;
+  const outH = clampEven(outW / ratio, 64, 4320);
+  return { preset: 'custom', width: outW, height: outH };
 }
