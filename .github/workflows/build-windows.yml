@@ -18,10 +18,10 @@ jobs:
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Set up Node.js 22
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v6
         with:
           node-version: 22
 
@@ -62,14 +62,14 @@ jobs:
             Format-Table FullName, Length
 
       - name: Upload Windows executable (standalone)
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: CineEditor-windows-x64-exe
           path: src-tauri/target/x86_64-pc-windows-msvc/release/CineEditor.exe
           if-no-files-found: error
 
       - name: Upload Windows installers (MSI and NSIS)
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: CineEditor-windows-x64-installers
           path: |
