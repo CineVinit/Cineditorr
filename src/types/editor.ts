@@ -402,6 +402,12 @@ export interface CustomResolutionPreset {
   scalingMode: ExportScalingMode;
 }
 
+export type ExportVideoCodec = 'h264' | 'h265';
+export type ExportEncoderPreference = 'auto' | 'hardware' | 'software';
+export type ExportAudioSampleRate = 44100 | 48000;
+export type ExportAudioBitrateKbps = 96 | 128 | 192 | 256 | 320;
+export type ExportQualityPreset = 'very_small' | 'low' | 'medium' | 'high' | 'best' | 'custom';
+
 export interface PersistedExportConfig {
   resolution: ExportResolution;
   customWidth: number;
@@ -413,6 +419,20 @@ export interface PersistedExportConfig {
   bitrateMbps: number;
   format: 'mp4' | 'webm';
   exportMode: 'final' | 'proxy';
+  videoCodec?: ExportVideoCodec;
+  encoderPreference?: ExportEncoderPreference;
+  audioSampleRate?: ExportAudioSampleRate;
+  audioBitrateKbps?: ExportAudioBitrateKbps;
+  qualityPreset?: ExportQualityPreset;
+  lowEndMode?: boolean;
+  outputDir?: string;
+}
+
+export type MemoryMode = 'auto' | 'manual' | 'low_memory';
+
+export interface MemoryPreferences {
+  mode: MemoryMode;
+  reservedMB: number;
 }
 
 export interface EditorSettings {
@@ -429,6 +449,7 @@ export interface EditorSettings {
   previewQuality?: 'performance' | 'balanced' | 'quality';
   renderCacheEnabled?: boolean;
   renderCacheMaxMB?: number;
+  memory?: MemoryPreferences;
   exportConfig?: PersistedExportConfig;
   customResolutionPresets?: CustomResolutionPreset[];
   guides?: GuideSettings;
@@ -459,6 +480,14 @@ export interface ExportSettings {
   bitrateMbps: number;
   format: 'mp4' | 'webm';
   exportMode: 'final' | 'proxy';
+  videoCodec?: ExportVideoCodec;
+  encoderPreference?: ExportEncoderPreference;
+  audioSampleRate?: ExportAudioSampleRate;
+  audioBitrateKbps?: ExportAudioBitrateKbps;
+  qualityPreset?: ExportQualityPreset;
+  lowEndMode?: boolean;
+  outputDir?: string;
+  outputFilename?: string;
 }
 
 export function defaultTransform(): ClipTransform {

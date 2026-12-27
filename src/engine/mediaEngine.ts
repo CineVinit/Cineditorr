@@ -7,6 +7,7 @@ import {
   getFileSize,
   probeMediaFfprobe,
 } from '../desktop/tauriBridge';
+import { memoryBudgetManager } from './memoryManager';
 
 export function detectMediaKind(file: File): MediaKind | null {
   const mime = file.type.toLowerCase();
@@ -25,13 +26,7 @@ export function detectMediaKind(file: File): MediaKind | null {
 }
 
 function getMaxWaveformDecodeBytes(): number {
-  const mem =
-    typeof navigator !== 'undefined'
-      ? (navigator as Navigator & { deviceMemory?: number }).deviceMemory
-      : undefined;
-  if (typeof mem === 'number' && mem <= 2) return 24 * 1024 * 1024;
-  if (typeof mem === 'number' && mem <= 4) return 40 * 1024 * 1024;
-  return 65 * 1024 * 1024;
+  return memoryBudgetManager.getAllocation().maxWaveformDecodeBytes;
 }
 
 async function computeWaveform(file: File, sampleCount: number): Promise<number[]> {

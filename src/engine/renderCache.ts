@@ -1,6 +1,7 @@
 import { ProjectData, TimelineClip } from '../types/editor';
 import { renderFrame, MediaElementCache } from './renderer';
 import { performanceManager } from './performanceManager';
+import { memoryBudgetManager } from './memoryManager';
 
 export interface RenderCacheStats {
   enabled: boolean;
@@ -167,13 +168,34 @@ class BackgroundRenderCache {
 
   getMaxBytes(): number {
     const tierMB = MAX_MB_BY_TIER[performanceManager.getBudget().tier];
-    const baseMB = this.customMaxMB !== null ? Math.min(this.customMaxMB, 256) : tierMB;
+    const memAllocMB = memoryBudgetManager.getAllocation().renderCacheMaxMB;
+    const baseMB =
+      this.customMaxMB !== null
+        ? Math.min(this.customMaxMB, memAllocMB, 256)
+        : Math.min(tierMB, memAllocMB);
     const pressure = readMemoryPressure();
     const factor = pressure === 'high' ? 0.35 : pressure === 'moderate' ? 0.7 : 1;
     return Math.round(baseMB * factor * 1024 * 1024);
   }
 
-  private enforceLimit(): void {
+  /** Evicts least-recently-used cached frames down to the specified fraction of current usage. */
+  evictToRatio(keepRatio: number): number {
+    const clamped = Math.max(0, Math.min(1, keepRatio));
+    const targetBytes = Math.floor(this.usedBytes * clamped);
+    const before = this.usedBytes;
+    const sorted = Array.from(this.entries.values()).sort((a, b) => a.lastUsed - b.lastUsed);
+    for (let i = 0; i < sorted.length && this.usedBytes > targetBytes; i++) {
+      const e = sorted[i];
+      e.canvas.width = 0;
+      e.canvas.height = 0;
+      this.usedBytes -= e.byteSize;
+      this.entries.delete(e.key);
+    }
+    if (this.usedBytes < 0) this.usedBytes = 0;
+    return Math.max(0, before - this.usedBytes);
+  }
+
+  enforceLimit(): void {
     const maxBytes = this.getMaxBytes();
     if (this.usedBytes <= maxBytes) return;
     const sorted = Array.from(this.entries.values()).sort((a, b) => a.lastUsed - b.lastUsed);
@@ -225,7 +247,8 @@ class BackgroundRenderCache {
     chromaMaxDim: number
   ): boolean {
     if (!this.enabled) return false;
-    if (readMemoryPressure() === 'high') {
+    const memAlloc = memoryBudgetManager.getAllocation();
+    if (!memAlloc.allowBackgroundWork || readMemoryPressure() === 'high') {
       this.enforceLimit();
       return false;
     }
@@ -307,6 +330,9 @@ class BackgroundRenderCache {
   }
 
   getStats(): RenderCacheStats {
+    const memPressure = memoryBudgetManager.getPressure();
+    const mappedPressure: 'low' | 'moderate' | 'high' =
+      memPressure === 'critical' ? 'high' : memPressure;
     return {
       enabled: this.enabled,
       entryCount: this.entries.size,
@@ -315,7 +341,7 @@ class BackgroundRenderCache {
       hits: this.hits,
       misses: this.misses,
       invalidated: this.invalidated,
-      memoryPressure: readMemoryPressure(),
+      memoryPressure: mappedPressure,
       segmentBucketSec: this.getBucketSec(),
     };
   }

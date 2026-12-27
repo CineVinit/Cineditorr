@@ -119,8 +119,31 @@ export function traceRoundedRect(
 }
 
 // Small bounded LRU cache of reusable Path2D rounded-rect masks for Celeron / 4GB systems.
-const MAX_MASK_CACHE = 64;
+let maxMaskCache = 64;
 const pathCache = new Map<string, Path2D>();
+
+export function setCornerMaskCacheLimit(limit: number): void {
+  maxMaskCache = Math.max(8, Math.min(256, Math.floor(limit)));
+  if (pathCache.size > maxMaskCache) {
+    trimCornerMaskCache(maxMaskCache);
+  }
+}
+
+export function trimCornerMaskCache(keepCount: number): number {
+  const target = Math.max(0, Math.floor(keepCount));
+  let removed = 0;
+  while (pathCache.size > target) {
+    const oldest = pathCache.keys().next().value;
+    if (oldest === undefined) break;
+    pathCache.delete(oldest);
+    removed++;
+  }
+  return removed;
+}
+
+export function getCornerMaskCacheSize(): number {
+  return pathCache.size;
+}
 
 export function clearCornerMaskCache(): void {
   pathCache.clear();
@@ -144,9 +167,8 @@ export function getCachedRoundedRectPath(
   }
   const path = new Path2D();
   traceRoundedRect(path, x, y, w, h, radii);
-  if (pathCache.size >= MAX_MASK_CACHE) {
-    const oldest = pathCache.keys().next().value;
-    if (oldest !== undefined) pathCache.delete(oldest);
+  if (pathCache.size >= maxMaskCache) {
+    trimCornerMaskCache(maxMaskCache - 1);
   }
   pathCache.set(key, path);
   return path;

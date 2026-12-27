@@ -1,4 +1,5 @@
 import { PerformanceMode, PreviewResolution } from '../types/editor';
+import { memoryBudgetManager } from './memoryManager';
 
 export type EffectivePerformanceTier = Exclude<PerformanceMode, 'auto'>;
 
@@ -164,7 +165,34 @@ class PerformanceManager {
   }
 
   getBudget(): PerformanceBudget {
-    return PERFORMANCE_BUDGETS[this.effectiveTier];
+    const base = PERFORMANCE_BUDGETS[this.effectiveTier];
+    const memPrefs = memoryBudgetManager.getPreferences();
+    const alloc = memoryBudgetManager.getAllocation();
+    const pressure = memoryBudgetManager.getPressure();
+
+    // In Manual mode with healthy pressure, let user's budget scale caches up or down;
+    // in Auto / Low Memory or under pressure, enforce protective upper bounds.
+    if (memPrefs.mode === 'manual' && pressure !== 'high' && pressure !== 'critical') {
+      return {
+        ...base,
+        maxVideos: alloc.maxVideoDecoders,
+        maxAudios: alloc.maxAudioDecoders,
+        maxImages: alloc.maxImageCache,
+        maxHistory: alloc.maxHistory,
+        maxThumbCache: alloc.maxThumbCache,
+        waveformBars: alloc.waveformBars,
+      };
+    }
+
+    return {
+      ...base,
+      maxVideos: Math.min(base.maxVideos, alloc.maxVideoDecoders),
+      maxAudios: Math.min(base.maxAudios, alloc.maxAudioDecoders),
+      maxImages: Math.min(base.maxImages, alloc.maxImageCache),
+      maxHistory: Math.min(base.maxHistory, alloc.maxHistory),
+      maxThumbCache: Math.min(base.maxThumbCache, alloc.maxThumbCache),
+      waveformBars: Math.min(base.waveformBars, alloc.waveformBars),
+    };
   }
 
   setBasePreviewRes(res: PreviewResolution): void {

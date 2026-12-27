@@ -407,3 +407,307 @@ export async function clearRenderCacheDirNative(): Promise<number> {
     return 0;
   }
 }
+
+export interface NativeSystemMemoryInfo {
+  available: boolean;
+  source: 'windows_api' | 'linux_proc' | 'unavailable';
+  totalBytes: number;
+  availableBytes: number;
+  usedBytes: number;
+  memoryLoadPercent: number;
+  processWorkingSetBytes: number | null;
+  processPrivateBytes: number | null;
+  totalPageFileBytes: number | null;
+  availablePageFileBytes: number | null;
+}
+
+export async function getSystemMemoryInfoNative(): Promise<NativeSystemMemoryInfo | null> {
+  if (!isTauriDesktop()) return null;
+  try {
+    return await invokeNative<NativeSystemMemoryInfo>('get_system_memory_info');
+  } catch {
+    return null;
+  }
+}
+
+export type CacheCategoryId =
+  | 'thumbnails'
+  | 'waveforms'
+  | 'decoded_frames'
+  | 'proxies'
+  | 'preview_cache'
+  | 'render_cache'
+  | 'metadata';
+
+export interface NativeCacheCategoryStatus {
+  id: CacheCategoryId;
+  label: string;
+  sizeBytes: number;
+  fileCount: number;
+  tempFileCount: number;
+}
+
+export interface NativeMediaCacheStatus {
+  cacheDir: string;
+  defaultCacheDir: string;
+  isCustomDir: boolean;
+  freeDiskBytes: number | null;
+  totalDiskBytes: number | null;
+  totalBytes: number;
+  recoverableBytes: number;
+  fileCount: number;
+  tempFileCount: number;
+  unknownFileCount: number;
+  manifestHealthy: boolean;
+  errorCount: number;
+  lastCleanupAtSec: number | null;
+  categories: NativeCacheCategoryStatus[];
+}
+
+export type DeleteCacheAction =
+  | 'unused'
+  | 'expired'
+  | 'thumbnails'
+  | 'waveforms'
+  | 'preview'
+  | 'all'
+  | 'size_limit';
+
+export interface NativeDeleteCacheRequest {
+  action: DeleteCacheAction;
+  maxAgeDays?: number;
+  maxSizeBytes?: number;
+  cleanupThresholdPercent?: number;
+  minFreeDiskBytes?: number;
+  activePaths: string[];
+  protectedMediaPaths: string[];
+}
+
+export interface NativeDeleteCachePreview {
+  fileCount: number;
+  recoverableBytes: number;
+  skippedInUseCount: number;
+  skippedUnknownCount: number;
+}
+
+export interface NativeDeleteCacheResult {
+  deletedCount: number;
+  deletedBytes: number;
+  skippedInUseCount: number;
+  skippedUnknownCount: number;
+  errors: string[];
+}
+
+export interface NativeChangeCacheDirResult {
+  cacheDir: string;
+  movedCount: number;
+  movedBytes: number;
+  skippedCount: number;
+  recreated: boolean;
+}
+
+export async function getMediaCacheStatusNative(
+  activePaths: string[]
+): Promise<NativeMediaCacheStatus | null> {
+  if (!isTauriDesktop()) return null;
+  try {
+    return await invokeNative<NativeMediaCacheStatus>('get_media_cache_status', { activePaths });
+  } catch {
+    return null;
+  }
+}
+
+export async function previewMediaCacheCleanupNative(
+  req: NativeDeleteCacheRequest
+): Promise<NativeDeleteCachePreview | null> {
+  if (!isTauriDesktop()) return null;
+  return invokeNative<NativeDeleteCachePreview>('preview_media_cache_cleanup', { req });
+}
+
+export async function deleteMediaCacheNative(
+  req: NativeDeleteCacheRequest
+): Promise<NativeDeleteCacheResult | null> {
+  if (!isTauriDesktop()) return null;
+  return invokeNative<NativeDeleteCacheResult>('delete_media_cache', { req });
+}
+
+export async function changeMediaCacheDirNative(
+  newDir: string,
+  mode: 'move' | 'recreate'
+): Promise<NativeChangeCacheDirResult> {
+  return invokeNative<NativeChangeCacheDirResult>('change_media_cache_dir', { newDir, mode });
+}
+
+export async function openCacheDirInExplorerNative(): Promise<void> {
+  if (!isTauriDesktop()) return;
+  await invokeNative<void>('open_cache_dir_in_explorer');
+}
+
+export async function getCacheErrorLogNative(): Promise<string> {
+  if (!isTauriDesktop()) return '';
+  try {
+    return await invokeNative<string>('get_cache_error_log');
+  } catch {
+    return '';
+  }
+}
+
+export interface NativeExportCapabilities {
+  ffmpegAvailable: boolean;
+  ffmpegVersion: string | null;
+  ffprobeAvailable: boolean;
+  encoders: string[];
+  hasLibx264: boolean;
+  hasLibx265: boolean;
+  hasAac: boolean;
+  hasLibvpx: boolean;
+  hasLibvpxVp9: boolean;
+  hasLibopus: boolean;
+  hwH264Encoders: string[];
+  hwHevcEncoders: string[];
+}
+
+export interface NativeExportDestinationValidation {
+  valid: boolean;
+  error: string | null;
+  warning: string | null;
+  normalizedFilename: string;
+  fullPath: string;
+  fileExists: boolean;
+  freeDiskBytes: number | null;
+  totalDiskBytes: number | null;
+}
+
+export interface NativeExportAudioTempSession {
+  sessionId: string;
+  path: string;
+}
+
+export interface NativeFfmpegExportStartRequest {
+  outputPath: string;
+  width: number;
+  height: number;
+  fps: number;
+  format: 'mp4' | 'webm';
+  videoCodec: 'h264' | 'h265';
+  encoderPreference: 'auto' | 'hardware' | 'software';
+  bitrateKbps: number;
+  audioSampleRate: 44100 | 48000;
+  audioBitrateKbps: number;
+  audioTempPath: string | null;
+  durationSec: number;
+  lowEndMode: boolean;
+}
+
+export interface NativeFfmpegExportStartResult {
+  sessionId: string;
+  encoderUsed: string;
+  codecUsed: string;
+  isHardware: boolean;
+  tempPath: string;
+  finalPath: string;
+}
+
+export interface NativeFfmpegExportFinishResult {
+  path: string;
+  fileName: string;
+  fileSize: number;
+  width: number | null;
+  height: number | null;
+  duration: number | null;
+  videoCodec: string | null;
+  audioCodec: string | null;
+  encoderUsed: string;
+  codecUsed: string;
+  framesWritten: number;
+}
+
+export async function probeExportCapabilitiesNative(): Promise<NativeExportCapabilities | null> {
+  if (!isTauriDesktop()) return null;
+  try {
+    return await invokeNative<NativeExportCapabilities>('probe_export_capabilities');
+  } catch {
+    return null;
+  }
+}
+
+export async function validateExportDestinationNative(params: {
+  folder: string;
+  filename: string;
+  extension: 'mp4' | 'webm';
+  estimatedBytes: number;
+}): Promise<NativeExportDestinationValidation | null> {
+  if (!isTauriDesktop()) return null;
+  return invokeNative<NativeExportDestinationValidation>('validate_export_destination', {
+    folder: params.folder,
+    filename: params.filename,
+    extension: params.extension,
+    estimatedBytes: Math.max(0, Math.round(params.estimatedBytes)),
+  });
+}
+
+export async function openFolderInExplorerNative(path: string): Promise<void> {
+  if (!isTauriDesktop() || !path) return;
+  await invokeNative<void>('open_folder_in_explorer', { path });
+}
+
+/**
+ * Streams an offline-mixed PCM WAV audio Blob into a safe app-cache temp file
+ * in 2 MB slices so audio never sits duplicated in RAM during video export.
+ */
+export async function writeExportAudioTempStreaming(blob: Blob): Promise<string> {
+  const session = await invokeNative<NativeExportAudioTempSession>('create_export_audio_temp');
+  try {
+    for (let offset = 0; offset < blob.size; offset += EXPORT_CHUNK_BYTES) {
+      const end = Math.min(blob.size, offset + EXPORT_CHUNK_BYTES);
+      const buffer = await blob.slice(offset, end).arrayBuffer();
+      const bytes = Array.from(new Uint8Array(buffer));
+      await invokeNative<void>('append_export_chunk', {
+        sessionId: session.sessionId,
+        chunk: bytes,
+      });
+    }
+    return await invokeNative<string>('finish_export_write', { sessionId: session.sessionId });
+  } catch (err) {
+    await invokeNative<void>('abort_export_write', { sessionId: session.sessionId }).catch(
+      () => undefined
+    );
+    throw err;
+  }
+}
+
+export async function beginFfmpegExportNative(
+  req: NativeFfmpegExportStartRequest
+): Promise<NativeFfmpegExportStartResult> {
+  return invokeNative<NativeFfmpegExportStartResult>('begin_ffmpeg_export', { req });
+}
+
+/**
+ * Sends a single raw RGBA video frame directly to FFmpeg's stdin pipe via Tauri 2
+ * binary IPC (zero JSON encoding overhead, zero frame accumulation in RAM).
+ */
+export async function writeFfmpegFrameNative(
+  sessionId: string,
+  rgbaFrame: Uint8Array | Uint8ClampedArray
+): Promise<number> {
+  const { invoke } = await loadCore();
+  const payload =
+    rgbaFrame instanceof Uint8Array
+      ? rgbaFrame
+      : new Uint8Array(rgbaFrame.buffer, rgbaFrame.byteOffset, rgbaFrame.byteLength);
+  return invoke<number>('write_ffmpeg_frame', payload, {
+    headers: { 'x-session-id': sessionId },
+  });
+}
+
+export async function finishFfmpegExportNative(
+  sessionId: string
+): Promise<NativeFfmpegExportFinishResult> {
+  return invokeNative<NativeFfmpegExportFinishResult>('finish_ffmpeg_export', { sessionId });
+}
+
+export async function abortFfmpegExportNative(sessionId: string): Promise<void> {
+  if (!isTauriDesktop() || !sessionId) return;
+  await invokeNative<void>('abort_ffmpeg_export', { sessionId }).catch(() => undefined);
+}
+

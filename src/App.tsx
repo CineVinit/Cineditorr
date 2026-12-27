@@ -41,6 +41,26 @@ import {
 } from './engine/renderer';
 import { performanceManager } from './engine/performanceManager';
 import { backgroundRenderCache } from './engine/renderCache';
+import {
+  loadPersistedMemoryPreferences,
+  memoryBudgetManager,
+} from './engine/memoryManager';
+import {
+  AUTO_CLEANUP_INTERVAL_MS,
+  MediaCacheRuntimeContext,
+  loadPersistedMediaCachePreferences,
+  runAutoCacheCleanup,
+} from './engine/mediaCacheManager';
+import {
+  getTextBitmapCacheStats,
+  setTextBitmapCacheLimit,
+  trimTextBitmapCache,
+} from './engine/textRenderer';
+import {
+  getCornerMaskCacheSize,
+  setCornerMaskCacheLimit,
+  trimCornerMaskCache,
+} from './engine/cornerMask';
 import { getDimensionsForAspect } from './utils/format';
 import { getProjectDuration } from './engine/exportEngine';
 import { ANIMATION_PRESETS, evaluateTransform, upsertKeyframe } from './engine/keyframes';
@@ -190,7 +210,9 @@ export default function App() {
   // Modals & notifications
   const [exportOpen, setExportOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [settingsInitialTab, setSettingsInitialTab] = useState<'general' | 'performance' | 'proxy'>('general');
+  const [settingsInitialTab, setSettingsInitialTab] = useState<
+    'general' | 'performance' | 'memory' | 'media_cache' | 'cache_management' | 'proxy'
+  >('general');
   const [proxyManagerOpen, setProxyManagerOpen] = useState(false);
   const [proxyQueuePaused, setProxyQueuePaused] = useState(false);
   const [proxyPromptAssetIds, setProxyPromptAssetIds] = useState<string[]>([]);
@@ -295,15 +317,136 @@ export default function App() {
     });
   }, []);
 
+  const showToast = useCallback((msg: string) => {
+    setToast(msg);
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => setToast(null), 2800);
+  }, []);
+
   // Sync non-destructive background render cache settings
   useEffect(() => {
     backgroundRenderCache.setEnabled(project.settings.renderCacheEnabled ?? true);
     backgroundRenderCache.setCustomMaxMB(project.settings.renderCacheMaxMB ?? null);
+    memoryBudgetManager.setUserRenderCacheCapMB(project.settings.renderCacheMaxMB ?? null);
   }, [project.settings.renderCacheEnabled, project.settings.renderCacheMaxMB]);
 
-  // Idle-only background render cache slice — pauses immediately during playback, export, or crop
+  // Wire Premiere-style memory budget manager to all real caches, decoders, and background tasks
   useEffect(() => {
-    if (isPlaying || exportOpen || cropMode || project.settings.renderCacheEnabled === false) {
+    memoryBudgetManager.setCacheUsageProvider({
+      getRenderCache: () => {
+        const s = backgroundRenderCache.getStats();
+        return { bytes: s.usedBytes, entries: s.entryCount };
+      },
+      getTextBitmapCache: () => {
+        const s = getTextBitmapCacheStats();
+        return { bytes: s.approxBytes, entries: s.count };
+      },
+      getCornerMaskCount: () => getCornerMaskCacheSize(),
+      getDecoderCounts: () => ({
+        videos: mediaCacheRef.current.videos.size,
+        audios: mediaCacheRef.current.audios.size,
+        images: mediaCacheRef.current.images.size,
+      }),
+    });
+
+    memoryBudgetManager.setPressureEvictHandler((pressure, alloc, reason) => {
+      // 1. Reduce text bitmap and corner mask caches
+      setTextBitmapCacheLimit(alloc.maxTextBitmapCache);
+      trimTextBitmapCache(
+        pressure === 'critical'
+          ? Math.min(4, alloc.maxTextBitmapCache)
+          : Math.min(alloc.maxTextBitmapCache, 10)
+      );
+      setCornerMaskCacheLimit(alloc.maxCornerMaskCache);
+      trimCornerMaskCache(
+        pressure === 'critical'
+          ? Math.min(12, alloc.maxCornerMaskCache)
+          : Math.min(alloc.maxCornerMaskCache, 28)
+      );
+
+      // 2. Evict unused cached composite frames (preserve project & original media)
+      if (pressure === 'critical') {
+        backgroundRenderCache.evictToRatio(0);
+      } else {
+        backgroundRenderCache.evictToRatio(0.3);
+      }
+
+      // 3. Evict inactive media decoders while keeping active playhead clips resident
+      const t = playTimeRef.current;
+      const proj = projectRef.current;
+      const protectedV = new Set<string>();
+      const protectedA = new Set<string>();
+      const protectedI = new Set<string>();
+      for (let i = 0; i < proj.clips.length; i++) {
+        const c = proj.clips[i];
+        if (t >= c.startTime - 0.1 && t <= c.startTime + c.duration + 0.1) {
+          if (c.kind === 'video') protectedV.add(c.id);
+          else if (c.kind === 'audio') protectedA.add(c.id);
+          else if (c.kind === 'image' && c.mediaId) protectedI.add(c.mediaId);
+        }
+      }
+      evictInactiveDecoders(
+        mediaCacheRef.current,
+        protectedV,
+        protectedA,
+        protectedI,
+        alloc.maxVideoDecoders,
+        alloc.maxAudioDecoders,
+        alloc.maxImageCache
+      );
+      performanceManager.setDecoderCounts(
+        mediaCacheRef.current.videos.size,
+        mediaCacheRef.current.audios.size,
+        mediaCacheRef.current.images.size
+      );
+
+      // 4. Trim undo history only on critical pressure (never drops unsaved current project state)
+      maxHistoryRef.current = alloc.maxHistory;
+      if (pressure === 'critical') {
+        setHistoryPast((prev) => (prev.length > alloc.maxHistory ? prev.slice(-alloc.maxHistory) : prev));
+      }
+
+      // 5. Update UI status cleanly
+      performanceManager.emit(true);
+      if (pressure === 'high' || pressure === 'critical') {
+        showToast(`${reason}: freed unused caches to keep editing smooth`);
+      }
+    });
+
+    const unsubscribe = memoryBudgetManager.subscribe((snap) => {
+      setTextBitmapCacheLimit(snap.allocation.maxTextBitmapCache);
+      setCornerMaskCacheLimit(snap.allocation.maxCornerMaskCache);
+      maxHistoryRef.current = snap.allocation.maxHistory;
+      backgroundRenderCache.enforceLimit();
+      if (!snap.allocation.allowBackgroundWork) {
+        backgroundRenderCache.evictToRatio(0.5);
+      }
+    });
+
+    void (async () => {
+      const sys = await memoryBudgetManager.refreshSystemMemory();
+      const restored = await loadPersistedMemoryPreferences(sys.totalMB ?? undefined);
+      memoryBudgetManager.applyPreferences(restored, false);
+    })();
+
+    memoryBudgetManager.startMonitoring();
+
+    return () => {
+      unsubscribe();
+      memoryBudgetManager.setPressureEvictHandler(null);
+      memoryBudgetManager.stopMonitoring();
+    };
+  }, [showToast]);
+
+  // Idle-only background render cache slice — pauses immediately during playback, export, crop, or memory pressure
+  useEffect(() => {
+    if (
+      isPlaying ||
+      exportOpen ||
+      cropMode ||
+      project.settings.renderCacheEnabled === false ||
+      !memoryBudgetManager.getAllocation().allowBackgroundWork
+    ) {
       return;
     }
     let cancelled = false;
@@ -368,17 +511,67 @@ export default function App() {
     chromaMaxDim,
   ]);
 
-  const showToast = useCallback((msg: string) => {
-    setToast(msg);
-    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = window.setTimeout(() => setToast(null), 2800);
-  }, []);
-
   const totalDuration = useMemo(() => getProjectDuration(project), [project]);
   const selectedClip = useMemo(
     () => project.clips.find((c) => c.id === selectedClipId) || null,
     [project.clips, selectedClipId]
   );
+
+  // Live active/protected paths & category counts for safe Media Cache operations
+  const cacheRuntimeContext = useMemo<MediaCacheRuntimeContext>(() => {
+    const activePaths: string[] = [];
+    const protectedMediaPaths: string[] = [];
+    const activeProxyCacheKeys = new Set<string>();
+    let thumbnailCount = 0;
+    let waveformCount = 0;
+    for (let i = 0; i < project.media.length; i++) {
+      const m = project.media[i];
+      if (m.sourcePath) protectedMediaPaths.push(m.sourcePath);
+      if (m.proxy?.cacheKey) activeProxyCacheKeys.add(m.proxy.cacheKey);
+      if (m.proxy?.storageLocation && !m.proxy.storageLocation.startsWith('IndexedDB://')) {
+        activePaths.push(m.proxy.storageLocation);
+      }
+      if (m.thumbnailUrl) thumbnailCount++;
+      if (m.waveform && m.waveform.length > 0) waveformCount++;
+    }
+    return {
+      activePaths,
+      protectedMediaPaths,
+      activeProxyCacheKeys,
+      thumbnailCount,
+      waveformCount,
+      metadataCount: project.media.length,
+      decodedFrameCount:
+        mediaCacheRef.current.videos.size +
+        mediaCacheRef.current.audios.size +
+        mediaCacheRef.current.images.size,
+    };
+  }, [project.media]);
+  const cacheRuntimeCtxRef = useRef(cacheRuntimeContext);
+  cacheRuntimeCtxRef.current = cacheRuntimeContext;
+
+  // Idle-only automatic media cache cleanup (delayed 20s after startup, every 6h)
+  useEffect(() => {
+    const attemptAutoCleanup = async () => {
+      if (isPlayingRef.current || exportOpenRef.current) return;
+      if (memoryBudgetManager.getPressure() === 'high' || memoryBudgetManager.getPressure() === 'critical') {
+        return;
+      }
+      const prefs = await loadPersistedMediaCachePreferences();
+      if (!prefs.cleanupByAgeEnabled && !prefs.cleanupBySizeEnabled) return;
+      await runAutoCacheCleanup(prefs, cacheRuntimeCtxRef.current);
+    };
+    const startupTimer = window.setTimeout(() => {
+      void attemptAutoCleanup();
+    }, 20_000);
+    const interval = window.setInterval(() => {
+      void attemptAutoCleanup();
+    }, AUTO_CLEANUP_INTERVAL_MS);
+    return () => {
+      window.clearTimeout(startupTimer);
+      window.clearInterval(interval);
+    };
+  }, []);
 
   const proxyGeneratingPct = useMemo(() => {
     const active = project.media.find((m) => m.proxy?.status === 'generating');
@@ -472,8 +665,11 @@ export default function App() {
     }
 
     const pxSettings = projectRef.current.settings.proxy;
+    const memAlloc = memoryBudgetManager.getAllocation();
     const pausedByApp =
       proxyQueuePausedRef.current ||
+      !memAlloc.allowBackgroundWork ||
+      memAlloc.maxProxyConcurrentJobs <= 0 ||
       (pxSettings.pauseDuringPlayback && isPlayingRef.current) ||
       (pxSettings.pauseDuringExport && exportOpenRef.current);
 
@@ -484,7 +680,11 @@ export default function App() {
       return;
     }
 
-    const maxJobs = clamp(pxSettings.maxConcurrentJobs || 1, 1, 2);
+    const maxJobs = clamp(
+      Math.min(pxSettings.maxConcurrentJobs || 1, memAlloc.maxProxyConcurrentJobs),
+      1,
+      2
+    );
     while (activeProxyJobsRef.current.size < maxJobs && proxyQueueRef.current.length > 0) {
       const nextId = proxyQueueRef.current.shift()!;
       if (activeProxyJobsRef.current.has(nextId)) continue;
@@ -528,9 +728,12 @@ export default function App() {
           storageLocation: pxSettings.storageLocation,
           shouldPause: () => {
             const cur = projectRef.current.settings.proxy;
+            const curMem = memoryBudgetManager.getAllocation();
             const recentlyActive = Date.now() - lastUserActivityRef.current < 1500;
             return (
               proxyQueuePausedRef.current ||
+              !curMem.allowBackgroundWork ||
+              curMem.maxProxyConcurrentJobs <= 0 ||
               recentlyActive ||
               (cur.pauseDuringPlayback && isPlayingRef.current) ||
               (cur.pauseDuringExport && exportOpenRef.current)
@@ -1112,7 +1315,10 @@ export default function App() {
           const asset = await importMediaFile(
             file,
             activeFolderId,
-            projectRef.current.settings.waveformSamples
+            Math.min(
+              projectRef.current.settings.waveformSamples,
+              memoryBudgetManager.getAllocation().waveformSamples
+            )
           );
           imported.push(asset);
         } catch (err) {
@@ -2515,7 +2721,10 @@ export default function App() {
           const fresh = await importMediaFile(
             match,
             asset.folderId,
-            projectRef.current.settings.waveformSamples
+            Math.min(
+              projectRef.current.settings.waveformSamples,
+              memoryBudgetManager.getAllocation().waveformSamples
+            )
           );
           nextMedia[i] = {
             ...asset,
@@ -3451,6 +3660,8 @@ export default function App() {
         <SettingsModal
           settings={project.settings}
           initialTab={settingsInitialTab}
+          cacheRuntimeContext={cacheRuntimeContext}
+          onToast={showToast}
           onUpdate={(patch: Partial<EditorSettings>) =>
             commitChange((prev) => ({ ...prev, settings: { ...prev.settings, ...patch } }), false)
           }

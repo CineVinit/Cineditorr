@@ -26,11 +26,54 @@ interface TextBitmapCacheEntry {
   lastUsed: number;
 }
 
-const MAX_TEXT_CACHE = 24;
+let maxTextCache = 24;
 const textBitmapCache = new Map<string, TextBitmapCacheEntry>();
 let cacheTick = 0;
 
+export function setTextBitmapCacheLimit(limit: number): void {
+  maxTextCache = Math.max(4, Math.min(96, Math.floor(limit)));
+  if (textBitmapCache.size > maxTextCache) {
+    trimTextBitmapCache(maxTextCache);
+  }
+}
+
+export function trimTextBitmapCache(keepCount: number): number {
+  const target = Math.max(0, Math.floor(keepCount));
+  let removed = 0;
+  while (textBitmapCache.size > target) {
+    let oldestKey = '';
+    let oldestTick = Infinity;
+    textBitmapCache.forEach((v, k) => {
+      if (v.lastUsed < oldestTick) {
+        oldestTick = v.lastUsed;
+        oldestKey = k;
+      }
+    });
+    if (!oldestKey) break;
+    const entry = textBitmapCache.get(oldestKey);
+    if (entry) {
+      entry.canvas.width = 0;
+      entry.canvas.height = 0;
+    }
+    textBitmapCache.delete(oldestKey);
+    removed++;
+  }
+  return removed;
+}
+
+export function getTextBitmapCacheStats(): { count: number; approxBytes: number; limit: number } {
+  let approxBytes = 0;
+  textBitmapCache.forEach((entry) => {
+    approxBytes += entry.canvas.width * entry.canvas.height * 4;
+  });
+  return { count: textBitmapCache.size, approxBytes, limit: maxTextCache };
+}
+
 export function clearTextBitmapCache(): void {
+  textBitmapCache.forEach((entry) => {
+    entry.canvas.width = 0;
+    entry.canvas.height = 0;
+  });
   textBitmapCache.clear();
   cacheTick = 0;
 }
@@ -44,16 +87,8 @@ function getCacheEntry(key: string): TextBitmapCacheEntry | undefined {
 }
 
 function setCacheEntry(key: string, entry: Omit<TextBitmapCacheEntry, 'lastUsed'>): void {
-  if (textBitmapCache.size >= MAX_TEXT_CACHE) {
-    let oldestKey = '';
-    let oldestTick = Infinity;
-    textBitmapCache.forEach((v, k) => {
-      if (v.lastUsed < oldestTick) {
-        oldestTick = v.lastUsed;
-        oldestKey = k;
-      }
-    });
-    if (oldestKey) textBitmapCache.delete(oldestKey);
+  if (textBitmapCache.size >= maxTextCache) {
+    trimTextBitmapCache(maxTextCache - 1);
   }
   textBitmapCache.set(key, { ...entry, lastUsed: ++cacheTick });
 }

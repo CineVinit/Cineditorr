@@ -19,24 +19,49 @@ import {
   Pencil,
   Trash2,
   Check,
+  FolderOpen,
+  Cpu,
+  HardDrive,
 } from 'lucide-react';
 import {
   CustomResolutionPreset,
   ExportAspectPreset,
+  ExportAudioBitrateKbps,
+  ExportAudioSampleRate,
+  ExportEncoderPreference,
+  ExportQualityPreset,
   ExportResolution,
   ExportScalingMode,
   ExportSettings,
+  ExportVideoCodec,
   PersistedExportConfig,
   ProjectData,
 } from '../types/editor';
 import {
+  AUDIO_BITRATE_OPTIONS,
+  AUDIO_SAMPLE_RATE_OPTIONS,
+  computeMaxSourceHeight,
   detectExportCapabilities,
+  estimateExportBytes,
+  exportTimelineNativeFfmpeg,
   exportTimelineToBlob,
   ExportProgress,
   getProjectDuration,
+  getRecommendedBitrateMbps,
   inspectVideoBlobMetadata,
+  QUALITY_PRESETS,
   saveExportBlobDesktop,
+  validateClientExportFilename,
 } from '../engine/exportEngine';
+import {
+  isTauriDesktop,
+  NativeExportCapabilities,
+  NativeExportDestinationValidation,
+  openFolderInExplorerNative,
+  pickFolderNative,
+  probeExportCapabilitiesNative,
+  validateExportDestinationNative,
+} from '../desktop/tauriBridge';
 import { createMediaElementCache, disposeMediaElementCache, renderFrame } from '../engine/renderer';
 import { detectDeviceMemoryGB } from '../engine/performanceManager';
 import {
@@ -50,7 +75,7 @@ import {
   validateExportDimensions,
 } from '../utils/format';
 
-const LAST_EXPORT_KEY = 'cineeditor_last_export_config_v1';
+const LAST_EXPORT_KEY = 'cineeditor_last_export_config_v2';
 const CUSTOM_PRESETS_KEY = 'cineeditor_custom_export_presets_v1';
 
 interface ExportModalProps {
@@ -64,11 +89,11 @@ const STANDARD_RESOLUTIONS: Array<{ value: Exclude<ExportResolution, 'custom'>; 
   { value: 144, label: '144p (Minimum)' },
   { value: 240, label: '240p (Ultra-light)' },
   { value: 360, label: '360p (Low-End Fast)' },
-  { value: 480, label: '480p (Balanced)' },
-  { value: 720, label: '720p HD' },
+  { value: 480, label: '480p (Balanced SD)' },
+  { value: 720, label: '720p HD (Recommended)' },
   { value: 1080, label: '1080p Full HD' },
   { value: 1440, label: '1440p QHD' },
-  { value: 2160, label: '2160p (4K)' },
+  { value: 2160, label: '2160p (4K UHD)' },
 ];
 
 const ASPECT_OPTIONS: Array<{ value: ExportAspectPreset; label: string }> = [
@@ -88,6 +113,14 @@ const QUICK_CUSTOM_SIZES: Array<{ w: number; h: number; label: string }> = [
   { w: 1080, h: 1920, label: '1080×1920' },
   { w: 1080, h: 1080, label: '1080×1080' },
 ];
+
+function slugifyName(raw: string): string {
+  const s = (raw || 'cineeditor-video')
+    .toLowerCase()
+    .replace(/[^a-z0-9-_]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  return s || 'cineeditor-video';
+}
 
 function loadStoredExportConfig(): Partial<PersistedExportConfig> | null {
   try {
@@ -125,6 +158,14 @@ function saveStoredPresets(presets: CustomResolutionPreset[]): void {
   }
 }
 
+function formatDurationShort(sec: number | null): string {
+  if (sec === null || !Number.isFinite(sec) || sec < 0) return 'Calculating...';
+  const total = Math.round(sec);
+  const m = Math.floor(total / 60);
+  const s = total % 60;
+  return m > 0 ? `${m}m ${String(s).padStart(2, '0')}s` : `${s}s`;
+}
+
 type PresetId = 'local' | 'youtube' | 'tiktok' | 'vimeo' | 'custom';
 
 interface PlatformPreset {
@@ -133,7 +174,7 @@ interface PlatformPreset {
   desc: string;
   resolution: ExportResolution;
   fps: 24 | 25 | 30;
-  bitrateMbps: number;
+  qualityPreset: ExportQualityPreset;
   icon: React.ComponentType<{ className?: string }>;
   iconColor: string;
   recommendedAspect?: string;
@@ -142,32 +183,32 @@ interface PlatformPreset {
 const PLATFORM_PRESETS: PlatformPreset[] = [
   {
     id: 'local',
-    label: 'Local Export',
-    desc: 'Balanced 720p HD for everyday playback',
+    label: 'MP4 Standard',
+    desc: 'Universal 720p H.264/AAC MP4 for everyday playback',
     resolution: 720,
     fps: 30,
-    bitrateMbps: 3.5,
+    qualityPreset: 'medium',
     icon: Monitor,
     iconColor: '#a78bfa',
   },
   {
     id: 'youtube',
     label: 'YouTube',
-    desc: 'Crisp 1080p HD stream bitrate',
+    desc: 'Crisp 1080p Full HD H.264/AAC delivery',
     resolution: 1080,
     fps: 30,
-    bitrateMbps: 8,
+    qualityPreset: 'high',
     icon: Youtube,
     iconColor: '#f43f5e',
     recommendedAspect: '16:9',
   },
   {
     id: 'tiktok',
-    label: 'TikTok',
-    desc: 'Mobile vertical-ready social preset',
+    label: 'TikTok / Reels',
+    desc: 'Compact mobile-ready MP4 export',
     resolution: 720,
     fps: 30,
-    bitrateMbps: 4.5,
+    qualityPreset: 'medium',
     icon: Clapperboard,
     iconColor: '#22d3ee',
     recommendedAspect: '9:16',
@@ -175,21 +216,21 @@ const PLATFORM_PRESETS: PlatformPreset[] = [
   {
     id: 'vimeo',
     label: 'Vimeo',
-    desc: 'High-clarity cinematic web delivery',
+    desc: 'High-clarity cinematic 24 fps MP4 delivery',
     resolution: 1080,
     fps: 24,
-    bitrateMbps: 10,
+    qualityPreset: 'best',
     icon: Video,
     iconColor: '#38bdf8',
     recommendedAspect: '16:9',
   },
   {
     id: 'custom',
-    label: 'Custom Preset',
-    desc: 'Fine-tune every encoding setting',
+    label: 'Custom',
+    desc: 'Fine-tune codec, audio, bitrate, and resolution',
     resolution: 720,
     fps: 30,
-    bitrateMbps: 5,
+    qualityPreset: 'custom',
     icon: Sliders,
     iconColor: '#c084fc',
   },
@@ -201,9 +242,30 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   onSaveCustomPresets,
   onClose,
 }) => {
-  const caps = useMemo(() => detectExportCapabilities(), []);
+  const isDesktop = isTauriDesktop();
+  const browserCaps = useMemo(() => detectExportCapabilities(), []);
   const totalDuration = useMemo(() => getProjectDuration(project), [project]);
   const deviceMem = useMemo(() => detectDeviceMemoryGB(), []);
+  const maxSourceHeight = useMemo(() => computeMaxSourceHeight(project), [project]);
+
+  const [nativeCaps, setNativeCaps] = useState<NativeExportCapabilities | null>(null);
+  const [capsLoading, setCapsLoading] = useState<boolean>(isDesktop);
+
+  useEffect(() => {
+    if (!isDesktop) return;
+    let active = true;
+    probeExportCapabilitiesNative()
+      .then((res) => {
+        if (!active) return;
+        setNativeCaps(res);
+      })
+      .finally(() => {
+        if (active) setCapsLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [isDesktop]);
 
   const initialConfig = useMemo<PersistedExportConfig>(() => {
     const projCfg = project.settings.exportConfig;
@@ -212,6 +274,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     const merged = projCfg || storedCfg;
     const customW = merged?.customWidth && merged.customWidth > 0 ? merged.customWidth : defaultDims.width;
     const customH = merged?.customHeight && merged.customHeight > 0 ? merged.customHeight : defaultDims.height;
+    const defaultLowEnd = (deviceMem ?? 4) <= 4;
     return {
       resolution: merged?.resolution ?? 720,
       customWidth: customW,
@@ -221,13 +284,15 @@ export const ExportModal: React.FC<ExportModalProps> = ({
       scalingMode: merged?.scalingMode ?? 'fit',
       fps: merged?.fps ?? project.settings.fps,
       bitrateMbps: merged?.bitrateMbps ?? 3.5,
-      format:
-        merged?.format === 'mp4' && caps.supportsMp4
-          ? 'mp4'
-          : merged?.format === 'webm' && caps.supportsWebm
-          ? 'webm'
-          : caps.recommendedFormat,
+      format: 'mp4', // MP4 is always the default export format
       exportMode: merged?.exportMode ?? 'final',
+      videoCodec: merged?.videoCodec ?? 'h264',
+      encoderPreference: merged?.encoderPreference ?? 'auto',
+      audioSampleRate: merged?.audioSampleRate ?? 48000,
+      audioBitrateKbps: merged?.audioBitrateKbps ?? 128,
+      qualityPreset: merged?.qualityPreset ?? 'medium',
+      lowEndMode: merged?.lowEndMode ?? defaultLowEnd,
+      outputDir: merged?.outputDir ?? '',
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -235,7 +300,6 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   const [presetId, setPresetId] = useState<PresetId>(
     initialConfig.resolution === 'custom' ? 'custom' : 'local'
   );
-  const [hwAccel, setHwAccel] = useState(true);
   const [settings, setSettings] = useState<ExportSettings>({
     resolution: initialConfig.resolution,
     customWidth: initialConfig.customWidth,
@@ -247,9 +311,26 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     bitrateMbps: initialConfig.bitrateMbps,
     format: initialConfig.format,
     exportMode: initialConfig.exportMode,
+    videoCodec: initialConfig.videoCodec ?? 'h264',
+    encoderPreference: initialConfig.encoderPreference ?? 'auto',
+    audioSampleRate: initialConfig.audioSampleRate ?? 48000,
+    audioBitrateKbps: initialConfig.audioBitrateKbps ?? 128,
+    qualityPreset: initialConfig.qualityPreset ?? 'medium',
+    lowEndMode: initialConfig.lowEndMode ?? (deviceMem ?? 4) <= 4,
+    outputDir: initialConfig.outputDir ?? '',
   });
 
-  // Raw string inputs preserve exact user typing so invalid entries are caught without silent coercion
+  const [outputDir, setOutputDir] = useState<string>(initialConfig.outputDir ?? '');
+  const [filenameInput, setFilenameInput] = useState<string>(() => {
+    const resLabel =
+      initialConfig.resolution === 'custom'
+        ? `${initialConfig.customWidth}x${initialConfig.customHeight}`
+        : `${initialConfig.resolution}p`;
+    return `${slugifyName(project.name)}-${resLabel}.mp4`;
+  });
+  const [destValidation, setDestValidation] = useState<NativeExportDestinationValidation | null>(null);
+  const [confirmOverwrite, setConfirmOverwrite] = useState(false);
+
   const [widthInput, setWidthInput] = useState(String(initialConfig.customWidth));
   const [heightInput, setHeightInput] = useState(String(initialConfig.customHeight));
   const lockedRatioRef = useRef(
@@ -284,6 +365,10 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     currentTime: 0,
     totalDuration,
     elapsedSeconds: 0,
+    etaSeconds: null,
+    stage: 'Preparing export...',
+    framesRendered: 0,
+    totalFrames: Math.max(1, Math.round(totalDuration * settings.fps)),
   });
   const [error, setError] = useState<string | null>(null);
   const [outputInfo, setOutputInfo] = useState<{
@@ -295,6 +380,12 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     requestedH: number;
     verifiedW: number | null;
     verifiedH: number | null;
+    duration?: number | null;
+    videoCodec?: string | null;
+    audioCodec?: string | null;
+    encoderUsed?: string;
+    framesWritten?: number;
+    warnings?: string[];
   } | null>(null);
   const abortRef = useRef<AbortController | null>(null);
 
@@ -319,7 +410,107 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     return resolveExportDimensions(project.settings.aspectRatio, settings.resolution);
   }, [isCustomRes, widthInput, heightInput, settings.customWidth, settings.customHeight, project.settings.aspectRatio, settings.resolution]);
 
-  // Keep modal preview thumbnail bounded (never allocate 4K preview frames on low-end PCs!)
+  const upscalingWarning =
+    maxSourceHeight > 0 && dims.height > maxSourceHeight
+      ? `Selected height (${dims.height}p) exceeds your highest source clip (${maxSourceHeight}p). Exporting higher than source adds file size without adding real detail.`
+      : null;
+
+  const estimatedBytes = useMemo(
+    () => estimateExportBytes(totalDuration, settings.bitrateMbps, settings.audioBitrateKbps ?? 128),
+    [totalDuration, settings.bitrateMbps, settings.audioBitrateKbps]
+  );
+
+  // Sync extension on filename when user switches MP4 <-> WebM
+  useEffect(() => {
+    setFilenameInput((prev) => {
+      const clean = prev.trim().replace(/\.(mp4|webm)$/i, '');
+      return `${clean || slugifyName(project.name)}.${settings.format}`;
+    });
+  }, [settings.format, project.name]);
+
+  const clientFilenameCheck = useMemo(
+    () => validateClientExportFilename(filenameInput, settings.format),
+    [filenameInput, settings.format]
+  );
+
+  // Real-time destination & disk-space validation on desktop
+  useEffect(() => {
+    if (!isDesktop) {
+      setDestValidation(null);
+      return;
+    }
+    if (!outputDir.trim() || !clientFilenameCheck.valid) {
+      setDestValidation(null);
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      validateExportDestinationNative({
+        folder: outputDir,
+        filename: filenameInput,
+        extension: settings.format,
+        estimatedBytes,
+      })
+        .then((res) => {
+          if (!cancelled) setDestValidation(res);
+        })
+        .catch(() => {
+          if (!cancelled) setDestValidation(null);
+        });
+    }, 180);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [isDesktop, outputDir, filenameInput, settings.format, estimatedBytes, clientFilenameCheck.valid]);
+
+  // Real codec availability (never show unavailable hardware encoders as active!)
+  const videoCodec: ExportVideoCodec = settings.videoCodec ?? 'h264';
+  const encoderPref: ExportEncoderPreference = settings.encoderPreference ?? 'auto';
+  const h264HwList = nativeCaps?.hwH264Encoders ?? [];
+  const hevcHwList = nativeCaps?.hwHevcEncoders ?? [];
+  const activeHwList = videoCodec === 'h265' ? hevcHwList : h264HwList;
+  const hevcSupported = isDesktop
+    ? Boolean(nativeCaps?.ffmpegAvailable && (nativeCaps.hasLibx265 || hevcHwList.length > 0))
+    : false;
+  const h264Supported = isDesktop
+    ? Boolean(nativeCaps?.ffmpegAvailable && (nativeCaps.hasLibx264 || h264HwList.length > 0))
+    : browserCaps.supportsMp4;
+  const hwAvailableForCodec = isDesktop && activeHwList.length > 0;
+  const nativeFfmpegReady = Boolean(isDesktop && nativeCaps?.ffmpegAvailable);
+
+  // Auto-keep codec valid if user switched from native -> browser or codec unsupported
+  const codecError = useMemo(() => {
+    if (settings.format === 'mp4') {
+      if (isDesktop && !capsLoading && nativeCaps && !nativeCaps.ffmpegAvailable) {
+        return 'FFmpeg was not detected on PATH. Install FFmpeg or include it beside CineEditor.exe for native MP4 encoding.';
+      }
+      if (isDesktop && !capsLoading && nativeCaps?.ffmpegAvailable) {
+        if (videoCodec === 'h265' && !hevcSupported) {
+          return 'H.265 / HEVC encoder is not available in this FFmpeg build. Select H.264 instead.';
+        }
+        if (videoCodec === 'h264' && !h264Supported) {
+          return 'H.264 encoder is not available in this FFmpeg build.';
+        }
+        if (encoderPref === 'hardware' && !hwAvailableForCodec) {
+          return `No hardware ${videoCodec.toUpperCase()} encoder is available on this system. Switch to Auto or Software.`;
+        }
+      }
+    }
+    return null;
+  }, [
+    settings.format,
+    isDesktop,
+    capsLoading,
+    nativeCaps,
+    videoCodec,
+    hevcSupported,
+    h264Supported,
+    encoderPref,
+    hwAvailableForCodec,
+  ]);
+
+  // Bounded modal preview thumbnail (never allocate 4K preview frames on low-end PCs)
   const previewDims = useMemo(() => {
     const safeW = Math.max(16, dims.width);
     const safeH = Math.max(16, dims.height);
@@ -331,10 +522,11 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     };
   }, [dims.width, dims.height]);
 
-  const estimatedBytes = Math.round(((settings.bitrateMbps + 0.128) * 1_000_000 * totalDuration) / 8);
   const activePreset = PLATFORM_PRESETS.find((p) => p.id === presetId) || PLATFORM_PRESETS[0];
+  const activeQualitySpec =
+    QUALITY_PRESETS.find((q) => q.id === (settings.qualityPreset ?? 'medium')) ?? QUALITY_PRESETS[2];
 
-  // Persist export config whenever settings change (debounced gently via effect)
+  // Persist export config without mutating project canvas/timeline settings
   useEffect(() => {
     const cfg: PersistedExportConfig = {
       resolution: settings.resolution,
@@ -347,6 +539,13 @@ export const ExportModal: React.FC<ExportModalProps> = ({
       bitrateMbps: settings.bitrateMbps,
       format: settings.format,
       exportMode: settings.exportMode,
+      videoCodec,
+      encoderPreference: encoderPref,
+      audioSampleRate: settings.audioSampleRate ?? 48000,
+      audioBitrateKbps: settings.audioBitrateKbps ?? 128,
+      qualityPreset: settings.qualityPreset ?? 'medium',
+      lowEndMode: settings.lowEndMode ?? (deviceMem ?? 4) <= 4,
+      outputDir,
     };
     saveStoredExportConfig(cfg);
     onSaveExportConfig?.(cfg);
@@ -362,15 +561,20 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     settings.bitrateMbps,
     settings.format,
     settings.exportMode,
+    videoCodec,
+    encoderPref,
+    settings.audioSampleRate,
+    settings.audioBitrateKbps,
+    settings.qualityPreset,
+    settings.lowEndMode,
+    outputDir,
   ]);
 
-  // Clean up modal preview cache
   useEffect(() => {
     const cache = previewCacheRef.current;
     return () => disposeMediaElementCache(cache);
   }, []);
 
-  // Draw live preview thumbnail reflecting exact scaling mode & aspect ratio
   useEffect(() => {
     const canvas = previewCanvasRef.current;
     if (!canvas) return;
@@ -385,7 +589,6 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     });
   }, [project, previewTime, previewDims.width, previewDims.height, settings.scalingMode]);
 
-  // Mini preview playback inside modal
   useEffect(() => {
     if (!previewPlaying || totalDuration <= 0.05) return;
     let raf = 0;
@@ -412,13 +615,19 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     setWidthInput(String(w));
     setHeightInput(String(h));
     setPresetId('custom');
-    setSettings((s) => ({
-      ...s,
-      resolution: 'custom',
-      customWidth: w,
-      customHeight: h,
-      customAspect: aspect,
-    }));
+    setSettings((s) => {
+      const qp = s.qualityPreset ?? 'medium';
+      const nextBitrate =
+        qp === 'custom' ? s.bitrateMbps : getRecommendedBitrateMbps(qp, h, s.fps, s.videoCodec ?? 'h264');
+      return {
+        ...s,
+        resolution: 'custom',
+        customWidth: w,
+        customHeight: h,
+        customAspect: aspect,
+        bitrateMbps: nextBitrate,
+      };
+    });
   };
 
   const handleWidthChange = (raw: string) => {
@@ -507,30 +716,136 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   const applyPreset = (preset: PlatformPreset) => {
     setPresetId(preset.id);
     if (preset.id !== 'custom') {
+      const targetDims = getDimensionsForAspect(
+        project.settings.aspectRatio,
+        typeof preset.resolution === 'number' ? preset.resolution : 720
+      );
+      const nextBitrate = getRecommendedBitrateMbps(
+        preset.qualityPreset,
+        targetDims.height,
+        preset.fps,
+        videoCodec
+      );
       setSettings((s) => ({
         ...s,
+        format: 'mp4',
         resolution: preset.resolution,
         fps: preset.fps,
-        bitrateMbps: preset.bitrateMbps,
+        qualityPreset: preset.qualityPreset,
+        bitrateMbps: nextBitrate,
       }));
     }
   };
 
-  const bitrateTier =
-    settings.bitrateMbps <= 2.5
-      ? 'low'
-      : settings.bitrateMbps <= 5.5
-      ? 'recommended'
-      : settings.bitrateMbps <= 8.5
-      ? 'high'
-      : 'custom';
+  const handleBrowseFolder = async () => {
+    const picked = await pickFolderNative('Choose Export Output Folder');
+    if (picked) {
+      setOutputDir(picked);
+      setSettings((s) => ({ ...s, outputDir: picked }));
+    }
+  };
 
-  const handleStart = async () => {
+  const runExportNow = async (skipOverwriteCheck = false) => {
     if (isCustomRes && !validation.valid) {
       setError(validation.error || 'Please fix the custom resolution before exporting.');
       setStatus('error');
       return;
     }
+    if (!clientFilenameCheck.valid) {
+      setError(clientFilenameCheck.error || 'Invalid output filename.');
+      setStatus('error');
+      return;
+    }
+    if (codecError) {
+      setError(codecError);
+      setStatus('error');
+      return;
+    }
+
+    // Desktop native FFmpeg export path
+    if (nativeFfmpegReady) {
+      let chosenDir = outputDir.trim();
+      if (!chosenDir) {
+        const picked = await pickFolderNative('Choose Export Output Folder');
+        if (!picked) return;
+        chosenDir = picked;
+        setOutputDir(picked);
+        setSettings((s) => ({ ...s, outputDir: picked }));
+      }
+
+      const check = await validateExportDestinationNative({
+        folder: chosenDir,
+        filename: filenameInput,
+        extension: settings.format,
+        estimatedBytes,
+      });
+      if (!check || !check.valid) {
+        setError(check?.error || 'Could not validate export destination folder.');
+        setStatus('error');
+        return;
+      }
+      if (check.fileExists && !skipOverwriteCheck) {
+        setDestValidation(check);
+        setConfirmOverwrite(true);
+        return;
+      }
+
+      setConfirmOverwrite(false);
+      setError(null);
+      setPreviewPlaying(false);
+      setStatus('exporting');
+      const controller = new AbortController();
+      abortRef.current = controller;
+
+      const exportPayload: ExportSettings = isCustomRes
+        ? {
+            ...settings,
+            customWidth: Number(widthInput),
+            customHeight: Number(heightInput),
+            outputDir: chosenDir,
+            outputFilename: check.normalizedFilename,
+          }
+        : {
+            ...settings,
+            outputDir: chosenDir,
+            outputFilename: check.normalizedFilename,
+          };
+
+      try {
+        const result = await exportTimelineNativeFfmpeg(
+          project,
+          exportPayload,
+          check.fullPath,
+          (p) => setProgress(p),
+          controller.signal
+        );
+        setOutputInfo({
+          size: result.fileSize,
+          filename: result.fileName,
+          savedNative: true,
+          savedPath: result.path,
+          requestedW: result.requestedWidth,
+          requestedH: result.requestedHeight,
+          verifiedW: result.verifiedWidth,
+          verifiedH: result.verifiedHeight,
+          duration: result.duration,
+          videoCodec: result.videoCodec,
+          audioCodec: result.audioCodec,
+          encoderUsed: result.encoderUsed,
+          framesWritten: result.framesWritten,
+          warnings: result.warnings,
+        });
+        setStatus('done');
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Export failed.');
+        setStatus('error');
+      } finally {
+        abortRef.current = null;
+      }
+      return;
+    }
+
+    // Browser / web preview fallback path (MediaRecorder)
     setError(null);
     setPreviewPlaying(false);
     setStatus('exporting');
@@ -538,11 +853,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     abortRef.current = controller;
 
     const exportPayload: ExportSettings = isCustomRes
-      ? {
-          ...settings,
-          customWidth: Number(widthInput),
-          customHeight: Number(heightInput),
-        }
+      ? { ...settings, customWidth: Number(widthInput), customHeight: Number(heightInput) }
       : settings;
 
     try {
@@ -552,18 +863,18 @@ export const ExportModal: React.FC<ExportModalProps> = ({
         (p) => setProgress(p),
         controller.signal
       );
-      const slug = (project.name || 'cineeditor')
-        .toLowerCase()
-        .replace(/[^a-z0-9-_]+/g, '-')
-        .replace(/^-+|-+$/g, '');
-      const resLabel = isCustomRes
-        ? `${result.requestedWidth}x${result.requestedHeight}`
-        : `${settings.resolution}p`;
-      const filename = `${slug || 'video'}-${resLabel}.${result.extension}`;
+      const baseName = clientFilenameCheck.normalized.replace(/\.(mp4|webm)$/i, '');
+      const filename = `${baseName}.${result.extension}`;
       const saved = await saveExportBlobDesktop(result.blob, filename, result.extension);
       if (!saved) {
         setStatus('idle');
         return;
+      }
+      const warnList: string[] = [];
+      if (settings.format === 'mp4' && result.extension !== 'mp4') {
+        warnList.push(
+          'Browser preview MediaRecorder does not support H.264/MP4 natively and produced WebM. Use the Windows desktop app with FFmpeg for genuine H.264/AAC MP4 exports.'
+        );
       }
       setOutputInfo({
         size: result.blob.size,
@@ -574,14 +885,22 @@ export const ExportModal: React.FC<ExportModalProps> = ({
         requestedH: result.requestedHeight,
         verifiedW: null,
         verifiedH: null,
+        encoderUsed: `Browser MediaRecorder (${result.extension.toUpperCase()})`,
+        warnings: warnList,
       });
       setStatus('done');
 
-      // Inspect actual encoded Blob metadata to verify exported file dimensions
       inspectVideoBlobMetadata(result.blob).then((meta) => {
         if (!meta || meta.width <= 0 || meta.height <= 0) return;
         setOutputInfo((prev) =>
-          prev ? { ...prev, verifiedW: meta.width, verifiedH: meta.height } : prev
+          prev
+            ? {
+                ...prev,
+                verifiedW: meta.width,
+                verifiedH: meta.height,
+                duration: meta.duration || prev.duration,
+              }
+            : prev
         );
       });
     } catch (err) {
@@ -596,9 +915,26 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     abortRef.current?.abort();
   };
 
+  const handleOpenFolder = async () => {
+    const target = outputInfo?.savedPath || outputDir;
+    if (!target) return;
+    try {
+      await openFolderInExplorerNative(target);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not open output folder.');
+    }
+  };
+
+  const canStart =
+    totalDuration > 0.05 &&
+    validation.valid &&
+    clientFilenameCheck.valid &&
+    !codecError &&
+    !(isDesktop && destValidation && !destValidation.valid);
+
   return (
     <div className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4">
-      <div className="w-full max-w-[920px] rounded-xl bg-[#13121e] border border-[#2b2742] shadow-2xl overflow-hidden flex flex-col max-h-[90vh] relative">
+      <div className="w-full max-w-[960px] rounded-xl bg-[#13121e] border border-[#2b2742] shadow-2xl overflow-hidden flex flex-col max-h-[92vh] relative">
         <button
           onClick={() => {
             if (status === 'exporting') handleCancel();
@@ -610,12 +946,11 @@ export const ExportModal: React.FC<ExportModalProps> = ({
           <X className="w-4 h-4" />
         </button>
 
-        {/* Main 3-Zone Studio Body matching Showcase Bottom-Right */}
         <div className="flex-1 flex min-h-0 overflow-hidden flex-col md:flex-row">
-          {/* Left Sidebar: Brand + Platform Presets */}
-          <aside className="md:w-[216px] shrink-0 bg-[#171528] border-b md:border-b-0 md:border-r border-[#27233d] p-3 flex md:flex-col gap-1.5 min-h-0 overflow-x-auto md:overflow-x-hidden md:overflow-y-auto overscroll-contain">
-            <div className="hidden md:flex items-center gap-2.5 px-2 pt-1 pb-4">
-              <svg width="28" height="28" viewBox="0 0 28 28" fill="none" aria-hidden="true">
+          {/* Left Sidebar: Brand + Delivery Presets */}
+          <aside className="md:w-[208px] shrink-0 bg-[#171528] border-b md:border-b-0 md:border-r border-[#27233d] p-3 flex md:flex-col gap-1.5 min-h-0 overflow-x-auto md:overflow-x-hidden md:overflow-y-auto overscroll-contain">
+            <div className="hidden md:flex items-center gap-2.5 px-2 pt-1 pb-3">
+              <svg width="26" height="26" viewBox="0 0 28 28" fill="none" aria-hidden="true">
                 <defs>
                   <linearGradient id="ceExpGrad" x1="0" y1="0" x2="28" y2="28" gradientUnits="userSpaceOnUse">
                     <stop stopColor="#c084fc" />
@@ -629,7 +964,14 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                 />
                 <path d="M11 9.5L18.5 14L11 18.5V9.5Z" fill="#ffffff" />
               </svg>
-              <span className="text-[17px] font-bold tracking-tight text-white">CineEditor</span>
+              <div>
+                <div className="text-[15px] font-bold tracking-tight text-white leading-none">
+                  Export Studio
+                </div>
+                <div className="text-[10px] text-[#8d86b0] mt-1">
+                  {nativeFfmpegReady ? 'Native FFmpeg Engine' : isDesktop ? 'Checking FFmpeg...' : 'Browser Preview'}
+                </div>
+              </div>
             </div>
 
             {PLATFORM_PRESETS.map((preset) => {
@@ -640,7 +982,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                   key={preset.id}
                   disabled={status === 'exporting'}
                   onClick={() => applyPreset(preset)}
-                  className={`flex items-center gap-3 px-3.5 py-2.5 rounded-lg text-[13px] font-medium transition-colors whitespace-nowrap shrink-0 text-left ${
+                  className={`flex items-center gap-2.5 px-3 py-2 rounded-lg text-[12px] font-medium transition-colors whitespace-nowrap shrink-0 text-left ${
                     active
                       ? 'bg-[#3c2378] text-white shadow-sm'
                       : 'text-[#cfc9e8] hover:bg-[#221e38] hover:text-white'
@@ -653,11 +995,26 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                 </button>
               );
             })}
+
+            <div className="hidden md:block mt-auto pt-3 border-t border-[#27233d] space-y-1.5 px-1 text-[10px] text-[#8d86b0]">
+              <div className="flex items-center gap-1.5 text-[#c4b5fd] font-medium">
+                <Cpu className="w-3.5 h-3.5 shrink-0" />
+                <span>Low-End Engine</span>
+              </div>
+              <p className="leading-relaxed">
+                Streams frames directly to FFmpeg with bounded decoder memory — safe for Celeron N3150 &amp; 4 GB RAM.
+              </p>
+              {isDesktop && nativeCaps?.ffmpegAvailable && (
+                <div className="pt-1 font-mono text-[9px] text-[#6ee7b7] truncate" title={nativeCaps.ffmpegVersion ?? ''}>
+                  FFmpeg ready · {hwAvailableForCodec ? `HW: ${activeHwList[0]}` : 'SW fallback'}
+                </div>
+              )}
+            </div>
           </aside>
 
-          {/* Center Settings + Right Preview */}
+          {/* Center Controls + Right Preview / Progress */}
           <div className="flex-1 min-h-0 p-5 pr-4 overflow-y-auto overscroll-contain flex flex-col lg:flex-row gap-5 min-w-0">
-            <div className="flex-1 space-y-4 min-w-0">
+            <div className="flex-1 space-y-3.5 min-w-0">
               <div>
                 <h3 className="text-[14px] font-semibold text-[#f5f3ff]">
                   Export Settings
@@ -672,172 +1029,244 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                 </div>
               ) : (
                 <div className="space-y-3 text-[12px]">
-                  {/* Quick Speed / Quality Export Presets */}
-                  <div className="space-y-1.5">
-                    <label className="text-[11px] text-[#9e96c2]">Encoding Profile</label>
-                    <div className="grid grid-cols-3 gap-1.5 p-1 rounded-lg bg-[#100f1a] border border-[#2a2640]">
-                      {(
-                        [
-                          {
-                            id: 'fast',
-                            label: 'Fast Export',
-                            desc: '480p · 24fps · 2 Mbps',
-                            res: 480 as ExportResolution,
-                            fps: 24 as const,
-                            bitrate: 2,
-                          },
-                          {
-                            id: 'balanced',
-                            label: 'Balanced',
-                            desc: '720p · 30fps · 3.5 Mbps',
-                            res: 720 as ExportResolution,
-                            fps: 30 as const,
-                            bitrate: 3.5,
-                          },
-                          {
-                            id: 'high',
-                            label: 'High Quality',
-                            desc: '1080p · 30fps · 8 Mbps',
-                            res: 1080 as ExportResolution,
-                            fps: 30 as const,
-                            bitrate: 8,
-                          },
-                        ] as const
-                      ).map((prof) => {
-                        const isActive =
-                          settings.resolution === prof.res &&
-                          settings.fps === prof.fps &&
-                          Math.abs(settings.bitrateMbps - prof.bitrate) < 0.1;
-                        return (
+                  {/* Output File & Folder */}
+                  <div className="rounded-lg bg-[#100f1a] border border-[#2a2640] p-3 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <label className="text-[11px] text-[#9e96c2] font-medium">Output File</label>
+                      {destValidation?.freeDiskBytes != null && (
+                        <span className="flex items-center gap-1 text-[10px] font-mono tabular-nums text-[#8d86b0]">
+                          <HardDrive className="w-3 h-3" />
+                          {formatFileSize(destValidation.freeDiskBytes)} free
+                        </span>
+                      )}
+                    </div>
+                    <input
+                      type="text"
+                      disabled={status === 'exporting'}
+                      value={filenameInput}
+                      onChange={(e) => {
+                        setFilenameInput(e.target.value);
+                        setConfirmOverwrite(false);
+                      }}
+                      placeholder={`my-video.${settings.format}`}
+                      aria-label="Output filename"
+                      className="w-full bg-[#1c1a2c] border border-[#302c49] focus:border-[#8b5cf6] rounded px-2.5 py-1.5 text-[12px] font-mono text-white outline-none"
+                    />
+                    {!clientFilenameCheck.valid && clientFilenameCheck.error && (
+                      <p className="text-[10px] text-[#fda4af]">{clientFilenameCheck.error}</p>
+                    )}
+
+                    {isDesktop && (
+                      <div className="space-y-1 pt-0.5">
+                        <label className="text-[10px] text-[#8d86b0]">Output Folder</label>
+                        <div className="flex gap-1.5">
+                          <input
+                            type="text"
+                            disabled={status === 'exporting'}
+                            value={outputDir}
+                            onChange={(e) => {
+                              setOutputDir(e.target.value);
+                              setConfirmOverwrite(false);
+                            }}
+                            placeholder="Choose folder (or prompt on Export)..."
+                            aria-label="Output folder"
+                            className="flex-1 min-w-0 bg-[#1c1a2c] border border-[#302c49] focus:border-[#8b5cf6] rounded px-2.5 py-1.5 text-[11px] font-mono text-[#d4cff0] outline-none"
+                          />
                           <button
-                            key={prof.id}
                             type="button"
                             disabled={status === 'exporting'}
-                            title={prof.desc}
-                            onClick={() => {
-                              setPresetId('custom');
-                              setSettings((s) => ({
-                                ...s,
-                                resolution: prof.res,
-                                fps: prof.fps,
-                                bitrateMbps: prof.bitrate,
-                              }));
-                            }}
-                            className={`py-1.5 px-2 rounded-md text-[11px] font-medium transition-colors truncate ${
-                              isActive
-                                ? 'bg-[#5b21b6] text-white'
-                                : 'text-[#9e96c2] hover:text-white hover:bg-[#1a1829]'
-                            }`}
+                            onClick={handleBrowseFolder}
+                            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded bg-[#231f3a] hover:bg-[#322c52] border border-[#3a345c] text-[11px] font-medium text-white shrink-0"
                           >
-                            {prof.label}
+                            <FolderOpen className="w-3.5 h-3.5" />
+                            <span>Browse</span>
                           </button>
-                        );
-                      })}
-                    </div>
-                  </div>
+                        </div>
+                      </div>
+                    )}
 
-                  {/* Export Source Quality Mode */}
-                  <div className="space-y-1.5">
-                    <label className="text-[11px] text-[#9e96c2]">Export Source Mode</label>
-                    <div className="grid grid-cols-2 gap-1.5 p-1 rounded-lg bg-[#100f1a] border border-[#2a2640]">
-                      <button
-                        type="button"
-                        disabled={status === 'exporting'}
-                        onClick={() => setSettings((s) => ({ ...s, exportMode: 'final' }))}
-                        className={`py-1.5 px-2 rounded-md text-[11px] font-medium transition-colors ${
-                          settings.exportMode === 'final'
-                            ? 'bg-[#7c3aed] text-white'
-                            : 'text-[#9e96c2] hover:text-white'
-                        }`}
-                      >
-                        Final Quality (Original)
-                      </button>
-                      <button
-                        type="button"
-                        disabled={status === 'exporting' || readyProxyCount === 0}
-                        title={
-                          readyProxyCount === 0
-                            ? 'Generate at least one proxy first to enable fast draft export'
-                            : 'Use cached low-res proxy files for a quick preview export'
-                        }
-                        onClick={() => setSettings((s) => ({ ...s, exportMode: 'proxy' }))}
-                        className={`py-1.5 px-2 rounded-md text-[11px] font-medium transition-colors disabled:opacity-35 disabled:pointer-events-none ${
-                          settings.exportMode === 'proxy'
-                            ? 'bg-[#d97706] text-white'
-                            : 'text-[#9e96c2] hover:text-white'
-                        }`}
-                      >
-                        Fast Proxy Preview
-                      </button>
-                    </div>
-                    {settings.exportMode === 'proxy' && (
-                      <p className="text-[11px] text-[#fcd34d] bg-[#2a2011] border border-[#61471c] rounded-md px-2.5 py-1.5">
-                        Draft mode: exporting with {readyProxyCount} cached proxy clip{readyProxyCount === 1 ? '' : 's'} for faster preview. Switch to Final Quality for original resolution.
+                    {destValidation && !destValidation.valid && destValidation.error && (
+                      <p className="text-[10px] text-[#fda4af]">{destValidation.error}</p>
+                    )}
+                    {destValidation?.valid && destValidation.warning && (
+                      <p className="text-[10px] text-[#fcd34d]">{destValidation.warning}</p>
+                    )}
+                    {destValidation?.valid && destValidation.fileExists && !confirmOverwrite && (
+                      <p className="text-[10px] text-[#fbbf24]">
+                        A file with this name already exists. You will be asked to confirm overwrite before exporting.
                       </p>
                     )}
                   </div>
 
-                  <div className="flex items-center justify-between gap-4">
-                    <label className="text-[#b5aed6] shrink-0">Format</label>
-                    <select
-                      disabled={status === 'exporting'}
-                      value={settings.format}
-                      onChange={(e) => {
-                        setPresetId('custom');
-                        setSettings((s) => ({ ...s, format: e.target.value as 'mp4' | 'webm' }));
-                      }}
-                      className="w-48 bg-[#1c1a2c] border border-[#302c49] focus:border-[#8b5cf6] rounded-md px-2.5 py-2 text-white outline-none cursor-pointer"
-                    >
-                      {caps.supportsMp4 && <option value="mp4">MP4 (H.264 / AAC)</option>}
-                      {caps.supportsWebm && <option value="webm">WebM (VP8/VP9 / Opus)</option>}
-                    </select>
-                  </div>
+                  {/* Format & Video Codec */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <label className="space-y-1">
+                      <span className="text-[11px] text-[#b5aed6] block">Format</span>
+                      <select
+                        disabled={status === 'exporting'}
+                        value={settings.format}
+                        onChange={(e) => {
+                          setPresetId('custom');
+                          setSettings((s) => ({ ...s, format: e.target.value as 'mp4' | 'webm' }));
+                        }}
+                        className="w-full bg-[#1c1a2c] border border-[#302c49] focus:border-[#8b5cf6] rounded-md px-2.5 py-1.5 text-white outline-none cursor-pointer"
+                      >
+                        <option value="mp4">MP4 (.mp4)</option>
+                        <option value="webm">WebM (.webm)</option>
+                      </select>
+                    </label>
 
-                  <div className="flex items-center justify-between gap-4">
-                    <label className="text-[#b5aed6] shrink-0">Resolution</label>
-                    <select
-                      disabled={status === 'exporting'}
-                      value={String(settings.resolution)}
-                      onChange={(e) => {
-                        const raw = e.target.value;
-                        setPresetId('custom');
-                        if (raw === 'custom') {
-                          const currW = settings.customWidth || dims.width;
-                          const currH = settings.customHeight || dims.height;
-                          setWidthInput(String(currW));
-                          setHeightInput(String(currH));
-                          lockedRatioRef.current = currW / Math.max(1, currH);
-                          setSettings((s) => ({
-                            ...s,
-                            resolution: 'custom',
-                            customWidth: currW,
-                            customHeight: currH,
-                          }));
-                        } else {
-                          setSettings((s) => ({
-                            ...s,
-                            resolution: Number(raw) as ExportResolution,
-                          }));
-                        }
-                      }}
-                      className="w-48 bg-[#1c1a2c] border border-[#302c49] focus:border-[#8b5cf6] rounded-md px-2.5 py-2 text-white outline-none cursor-pointer"
-                    >
-                      {STANDARD_RESOLUTIONS.map((opt) => (
-                        <option key={opt.value} value={String(opt.value)}>
-                          {opt.label}
+                    <label className="space-y-1">
+                      <span className="text-[11px] text-[#b5aed6] block">Video Codec</span>
+                      <select
+                        disabled={status === 'exporting' || settings.format === 'webm'}
+                        value={videoCodec}
+                        onChange={(e) => {
+                          const nextCodec = e.target.value as ExportVideoCodec;
+                          setPresetId('custom');
+                          setSettings((s) => {
+                            const qp = s.qualityPreset ?? 'medium';
+                            const nextBitrate =
+                              qp === 'custom'
+                                ? s.bitrateMbps
+                                : getRecommendedBitrateMbps(qp, dims.height, s.fps, nextCodec);
+                            return { ...s, videoCodec: nextCodec, bitrateMbps: nextBitrate };
+                          });
+                        }}
+                        className="w-full bg-[#1c1a2c] border border-[#302c49] focus:border-[#8b5cf6] rounded-md px-2.5 py-1.5 text-white outline-none cursor-pointer disabled:opacity-50"
+                      >
+                        <option value="h264">H.264 / AVC (Default)</option>
+                        <option value="h265" disabled={isDesktop ? !hevcSupported : true}>
+                          H.265 / HEVC {isDesktop ? (hevcSupported ? '(Available)' : '(Unavailable)') : '(Desktop Only)'}
                         </option>
-                      ))}
-                      <option value="custom">Custom</option>
-                    </select>
+                      </select>
+                    </label>
                   </div>
 
-                  {/* Custom Resolution Panel (shown ONLY when Custom is selected) */}
+                  {/* Encoder Mode (strictly honest about real HW availability) */}
+                  {settings.format === 'mp4' && (
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between">
+                        <span className="text-[11px] text-[#b5aed6]">Encoder</span>
+                        <span className="text-[10px] font-mono text-[#8d86b0]">
+                          {nativeFfmpegReady
+                            ? hwAvailableForCodec
+                              ? `Detected: ${activeHwList.join(', ')}`
+                              : `Software: ${videoCodec === 'h265' ? 'libx265' : 'libx264'}`
+                            : isDesktop
+                            ? 'Probing encoders...'
+                            : 'Browser fallback'}
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-3 gap-1 p-1 rounded-lg bg-[#100f1a] border border-[#2a2640]">
+                        {(
+                          [
+                            { id: 'auto', label: 'Auto (Safe)' },
+                            { id: 'hardware', label: hwAvailableForCodec ? 'Hardware' : 'Hardware (N/A)' },
+                            { id: 'software', label: 'Software' },
+                          ] as const
+                        ).map((opt) => {
+                          const disabledOpt =
+                            status === 'exporting' ||
+                            (opt.id === 'hardware' && !hwAvailableForCodec);
+                          return (
+                            <button
+                              key={opt.id}
+                              type="button"
+                              disabled={disabledOpt}
+                              onClick={() =>
+                                setSettings((s) => ({ ...s, encoderPreference: opt.id }))
+                              }
+                              className={`py-1 px-2 rounded text-[11px] font-medium transition-colors disabled:opacity-40 disabled:pointer-events-none ${
+                                encoderPref === opt.id
+                                  ? 'bg-[#5b21b6] text-white'
+                                  : 'text-[#9e96c2] hover:text-white'
+                              }`}
+                            >
+                              {opt.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
+                  {codecError && (
+                    <div className="p-2.5 rounded-lg bg-[#2e1620] border border-[#61273b] text-[#fecdd3] text-[11px] flex items-start gap-2">
+                      <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-[#f43f5e]" />
+                      <span>{codecError}</span>
+                    </div>
+                  )}
+
+                  {/* Resolution & Frame Rate */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <label className="space-y-1">
+                      <span className="text-[11px] text-[#b5aed6] block">Resolution</span>
+                      <select
+                        disabled={status === 'exporting'}
+                        value={String(settings.resolution)}
+                        onChange={(e) => {
+                          const raw = e.target.value;
+                          setPresetId('custom');
+                          if (raw === 'custom') {
+                            const currW = settings.customWidth || dims.width;
+                            const currH = settings.customHeight || dims.height;
+                            setWidthInput(String(currW));
+                            setHeightInput(String(currH));
+                            lockedRatioRef.current = currW / Math.max(1, currH);
+                            setSettings((s) => ({
+                              ...s,
+                              resolution: 'custom',
+                              customWidth: currW,
+                              customHeight: currH,
+                            }));
+                          } else {
+                            const resNum = Number(raw) as Exclude<ExportResolution, 'custom'>;
+                            const targetDims = getDimensionsForAspect(project.settings.aspectRatio, resNum);
+                            setSettings((s) => {
+                              const qp = s.qualityPreset ?? 'medium';
+                              const nextBitrate =
+                                qp === 'custom'
+                                  ? s.bitrateMbps
+                                  : getRecommendedBitrateMbps(qp, targetDims.height, s.fps, s.videoCodec ?? 'h264');
+                              return { ...s, resolution: resNum, bitrateMbps: nextBitrate };
+                            });
+                          }
+                        }}
+                        className="w-full bg-[#1c1a2c] border border-[#302c49] focus:border-[#8b5cf6] rounded-md px-2.5 py-1.5 text-white outline-none cursor-pointer"
+                      >
+                        {STANDARD_RESOLUTIONS.map((opt) => (
+                          <option key={opt.value} value={String(opt.value)}>
+                            {opt.label}
+                          </option>
+                        ))}
+                        <option value="custom">Custom Resolution</option>
+                      </select>
+                    </label>
+
+                    <label className="space-y-1">
+                      <span className="text-[11px] text-[#b5aed6] block">Frame Rate</span>
+                      <select
+                        disabled={status === 'exporting'}
+                        value={settings.fps}
+                        onChange={(e) => {
+                          setPresetId('custom');
+                          setSettings((s) => ({ ...s, fps: Number(e.target.value) as 24 | 25 | 30 }));
+                        }}
+                        className="w-full bg-[#1c1a2c] border border-[#302c49] focus:border-[#8b5cf6] rounded-md px-2.5 py-1.5 text-white outline-none cursor-pointer"
+                      >
+                        <option value={24}>24 FPS (Film)</option>
+                        <option value={25}>25 FPS (PAL)</option>
+                        <option value={30}>30 FPS (Standard)</option>
+                      </select>
+                    </label>
+                  </div>
+
+                  {/* Custom Resolution Panel */}
                   {isCustomRes && (
                     <div className="rounded-lg bg-[#100f1a] border border-[#2d2945] p-3 space-y-2.5">
                       <div className="flex items-center justify-between gap-2">
-                        <span className="text-[11px] font-medium text-[#ddd6fe]">
-                          Custom Dimensions
-                        </span>
+                        <span className="text-[11px] font-medium text-[#ddd6fe]">Custom Dimensions</span>
                         <div className="flex items-center gap-1">
                           <button
                             type="button"
@@ -853,7 +1282,6 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                               }
                               setSettings((s) => ({ ...s, lockAspect: nextLock }));
                             }}
-                            title={settings.lockAspect ? 'Unlock aspect ratio' : 'Lock aspect ratio'}
                             className={`flex items-center gap-1 px-2 py-1 rounded text-[10px] font-medium border transition-colors ${
                               settings.lockAspect
                                 ? 'bg-[#3c2378] border-[#7c3aed] text-white'
@@ -886,7 +1314,6 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                             step={2}
                             min={16}
                             max={7680}
-                            aria-label="Custom export width"
                             className="w-full bg-[#1c1a2c] border border-[#302c49] focus:border-[#8b5cf6] rounded px-2 py-1.5 font-mono tabular-nums text-[12px] text-white outline-none"
                           />
                         </label>
@@ -900,7 +1327,6 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                             step={2}
                             min={16}
                             max={4320}
-                            aria-label="Custom export height"
                             className="w-full bg-[#1c1a2c] border border-[#302c49] focus:border-[#8b5cf6] rounded px-2 py-1.5 font-mono tabular-nums text-[12px] text-white outline-none"
                           />
                         </label>
@@ -913,7 +1339,6 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                             disabled={status === 'exporting'}
                             value={settings.customAspect ?? 'custom'}
                             onChange={(e) => handleAspectPresetChange(e.target.value as ExportAspectPreset)}
-                            aria-label="Custom aspect ratio"
                             className="w-full bg-[#1c1a2c] border border-[#302c49] focus:border-[#8b5cf6] rounded px-2 py-1.5 text-[11px] text-white outline-none cursor-pointer"
                           >
                             {ASPECT_OPTIONS.map((opt) => (
@@ -945,7 +1370,6 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                         </div>
                       </div>
 
-                      {/* Quick common dimensions */}
                       <div className="flex flex-wrap gap-1 pt-0.5">
                         {QUICK_CUSTOM_SIZES.map((sz) => (
                           <button
@@ -953,14 +1377,14 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                             type="button"
                             disabled={status === 'exporting'}
                             onClick={() => applyCustomSize(sz.w, sz.h)}
-                            className="px-1.5 py-0.5 rounded bg-[#1a1829] hover:bg-[#2a2544] border border-[#2d2945] font-mono text-[10px] text-[#cfc9e8] transition-colors"
+                            className="px-1.5 py-0.5 rounded bg-[#1a1829] hover:bg-[#2a2544] border border-[#2d2945] font-mono text-[10px] text-[#cfc9e8]"
                           >
                             {sz.label}
                           </button>
                         ))}
                       </div>
 
-                      {/* Saved Custom Presets (Save / Load / Rename / Delete) */}
+                      {/* Saved Custom Presets */}
                       <div className="pt-2 border-t border-[#232035] space-y-1.5">
                         <div className="flex items-center justify-between">
                           <span className="text-[10px] text-[#8d86b0]">Saved Resolution Presets</span>
@@ -974,7 +1398,6 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                             <span>Save Preset</span>
                           </button>
                         </div>
-
                         {showSavePreset && (
                           <div className="flex gap-1.5">
                             <input
@@ -996,7 +1419,6 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                             </button>
                           </div>
                         )}
-
                         {customPresets.length > 0 && (
                           <div className="space-y-1 max-h-24 overflow-y-auto overscroll-contain pr-0.5">
                             {customPresets.map((p) => (
@@ -1076,7 +1498,6 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                     </div>
                   )}
 
-                  {/* Scaling mode for standard presets when aspect differs */}
                   {!isCustomRes && (
                     <div className="flex items-center justify-between gap-4">
                       <label className="text-[#b5aed6] shrink-0">Scaling Mode</label>
@@ -1100,116 +1521,217 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                     </div>
                   )}
 
-                  {/* Validation Error & Low-End Hardware Warning */}
+                  {/* Dimension & Upscaling Warnings */}
                   {!validation.valid && validation.error && (
                     <div className="p-2.5 rounded-lg bg-[#2e1620] border border-[#61273b] text-[#fecdd3] text-[11px] flex items-start gap-2">
                       <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-[#f43f5e]" />
                       <span>{validation.error}</span>
                     </div>
                   )}
-                  {validation.valid && validation.warning && (
+                  {validation.valid && (validation.warning || upscalingWarning) && (
                     <div className="p-2.5 rounded-lg bg-[#2a2011] border border-[#61471c] text-[#fcd34d] text-[11px] flex items-start gap-2">
                       <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-[#fbbf24]" />
-                      <span>{validation.warning}</span>
+                      <span>{validation.warning || upscalingWarning}</span>
                     </div>
                   )}
 
-                  <div className="flex items-center justify-between gap-4">
-                    <label className="text-[#b5aed6] shrink-0">Frame Rate</label>
-                    <select
-                      disabled={status === 'exporting'}
-                      value={settings.fps}
-                      onChange={(e) => {
-                        setPresetId('custom');
-                        setSettings((s) => ({ ...s, fps: Number(e.target.value) as 24 | 25 | 30 }));
-                      }}
-                      className="w-48 bg-[#1c1a2c] border border-[#302c49] focus:border-[#8b5cf6] rounded-md px-2.5 py-2 text-white outline-none cursor-pointer"
-                    >
-                      <option value={24}>24 FPS</option>
-                      <option value={25}>25 FPS</option>
-                      <option value={30}>30 FPS</option>
-                    </select>
-                  </div>
-
-                  <div className="flex items-center justify-between gap-4">
-                    <label className="text-[#b5aed6] shrink-0">Bitrate</label>
-                    <select
-                      disabled={status === 'exporting'}
-                      value={bitrateTier}
-                      onChange={(e) => {
-                        const val = e.target.value;
-                        const map: Record<string, number> = {
-                          low: 2,
-                          recommended: 3.5,
-                          high: 8,
-                          custom: settings.bitrateMbps,
-                        };
-                        setPresetId('custom');
-                        setSettings((s) => ({ ...s, bitrateMbps: map[val] ?? 3.5 }));
-                      }}
-                      className="w-48 bg-[#1c1a2c] border border-[#302c49] focus:border-[#8b5cf6] rounded-md px-2.5 py-2 text-white outline-none cursor-pointer"
-                    >
-                      <option value="low">Compact (2.0 Mbps)</option>
-                      <option value="recommended">Recommended (3.5 Mbps)</option>
-                      <option value="high">High (8.0 Mbps)</option>
-                      <option value="custom">Custom ({settings.bitrateMbps.toFixed(1)} Mbps)</option>
-                    </select>
-                  </div>
-
-                  <div className="space-y-1 pt-1">
-                    <div className="flex justify-between text-[11px]">
-                      <span className="text-[#8d86b0]">Fine-tune bitrate</span>
-                      <span className="font-mono tabular-nums text-[#e9ddff]">
-                        {settings.bitrateMbps.toFixed(1)} Mbps
-                      </span>
+                  {/* Quality Preset & Bitrate */}
+                  <div className="rounded-lg bg-[#100f1a] border border-[#2a2640] p-3 space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <label className="text-[11px] text-[#b5aed6] font-medium">Quality Preset</label>
+                      <select
+                        disabled={status === 'exporting'}
+                        value={settings.qualityPreset ?? 'medium'}
+                        onChange={(e) => {
+                          const qp = e.target.value as ExportQualityPreset;
+                          setPresetId('custom');
+                          setSettings((s) => ({
+                            ...s,
+                            qualityPreset: qp,
+                            bitrateMbps:
+                              qp === 'custom'
+                                ? s.bitrateMbps
+                                : getRecommendedBitrateMbps(qp, dims.height, s.fps, s.videoCodec ?? 'h264'),
+                          }));
+                        }}
+                        className="w-44 bg-[#1c1a2c] border border-[#302c49] focus:border-[#8b5cf6] rounded px-2 py-1 text-[11px] text-white outline-none cursor-pointer"
+                      >
+                        {QUALITY_PRESETS.map((q) => (
+                          <option key={q.id} value={q.id}>
+                            {q.label}
+                          </option>
+                        ))}
+                      </select>
                     </div>
-                    <input
-                      disabled={status === 'exporting'}
-                      type="range"
-                      min={1}
-                      max={12}
-                      step={0.5}
-                      value={settings.bitrateMbps}
-                      onChange={(e) => {
-                        setPresetId('custom');
-                        setSettings((s) => ({ ...s, bitrateMbps: parseFloat(e.target.value) }));
-                      }}
-                      className="w-full studio-slider"
-                    />
+                    <p className="text-[10px] text-[#8d86b0] leading-relaxed">
+                      {activeQualitySpec.shortDesc}. Higher bitrate keeps sharper detail and motion at the cost of a larger file; lower bitrate shrinks file size but may soften dark or fast scenes.
+                    </p>
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between text-[11px]">
+                        <span className="text-[#9e96c2]">Video Bitrate</span>
+                        <div className="flex items-center gap-1.5">
+                          <input
+                            type="number"
+                            disabled={status === 'exporting'}
+                            min={0.25}
+                            max={60}
+                            step={0.25}
+                            value={settings.bitrateMbps}
+                            onChange={(e) => {
+                              const v = parseFloat(e.target.value);
+                              if (!Number.isFinite(v)) return;
+                              setPresetId('custom');
+                              setSettings((s) => ({
+                                ...s,
+                                qualityPreset: 'custom',
+                                bitrateMbps: Math.max(0.25, Math.min(60, v)),
+                              }));
+                            }}
+                            aria-label="Video bitrate in Mbps"
+                            className="w-16 bg-[#1c1a2c] border border-[#302c49] focus:border-[#8b5cf6] rounded px-1.5 py-0.5 font-mono tabular-nums text-[11px] text-right text-white outline-none"
+                          />
+                          <span className="text-[10px] font-mono text-[#8d86b0]">Mbps</span>
+                        </div>
+                      </div>
+                      <input
+                        disabled={status === 'exporting'}
+                        type="range"
+                        min={0.5}
+                        max={25}
+                        step={0.25}
+                        value={Math.min(25, settings.bitrateMbps)}
+                        onChange={(e) => {
+                          setPresetId('custom');
+                          setSettings((s) => ({
+                            ...s,
+                            qualityPreset: 'custom',
+                            bitrateMbps: parseFloat(e.target.value),
+                          }));
+                        }}
+                        className="w-full studio-slider"
+                      />
+                    </div>
                   </div>
 
-                  <label className="pt-2 flex items-center gap-2.5 cursor-pointer select-none">
-                    <input
-                      type="checkbox"
-                      checked={hwAccel}
-                      onChange={(e) => setHwAccel(e.target.checked)}
-                      className="w-4 h-4 accent-[#7c3aed] rounded"
-                    />
-                    <span className="text-[12px] text-[#d4cff0]">
-                      Hardware Acceleration (if available)
-                    </span>
-                  </label>
+                  {/* Audio Settings */}
+                  <div className="grid grid-cols-3 gap-2">
+                    <div className="space-y-1">
+                      <span className="text-[10px] text-[#8d86b0] block">Audio Codec</span>
+                      <div className="bg-[#181627] border border-[#2a2640] rounded px-2 py-1.5 text-[11px] font-mono text-[#d4cff0]">
+                        {settings.format === 'mp4' ? 'AAC · Stereo' : 'Opus · Stereo'}
+                      </div>
+                    </div>
+                    <label className="space-y-1">
+                      <span className="text-[10px] text-[#8d86b0] block">Sample Rate</span>
+                      <select
+                        disabled={status === 'exporting' || settings.format === 'webm'}
+                        value={settings.audioSampleRate ?? 48000}
+                        onChange={(e) =>
+                          setSettings((s) => ({
+                            ...s,
+                            audioSampleRate: Number(e.target.value) as ExportAudioSampleRate,
+                          }))
+                        }
+                        className="w-full bg-[#1c1a2c] border border-[#302c49] focus:border-[#8b5cf6] rounded px-2 py-1.5 text-[11px] font-mono text-white outline-none cursor-pointer disabled:opacity-50"
+                      >
+                        {AUDIO_SAMPLE_RATE_OPTIONS.map((sr) => (
+                          <option key={sr} value={sr}>
+                            {sr === 44100 ? '44.1 kHz' : '48 kHz'}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <label className="space-y-1">
+                      <span className="text-[10px] text-[#8d86b0] block">Audio Bitrate</span>
+                      <select
+                        disabled={status === 'exporting'}
+                        value={settings.audioBitrateKbps ?? 128}
+                        onChange={(e) =>
+                          setSettings((s) => ({
+                            ...s,
+                            audioBitrateKbps: Number(e.target.value) as ExportAudioBitrateKbps,
+                          }))
+                        }
+                        className="w-full bg-[#1c1a2c] border border-[#302c49] focus:border-[#8b5cf6] rounded px-2 py-1.5 text-[11px] font-mono text-white outline-none cursor-pointer"
+                      >
+                        {AUDIO_BITRATE_OPTIONS.map((kbps) => (
+                          <option key={kbps} value={kbps}>
+                            {kbps} kbps
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  </div>
+
+                  {/* Low-End Export Mode & Source Mode */}
+                  <div className="space-y-2 pt-0.5">
+                    <div className="grid grid-cols-2 gap-1.5 p-1 rounded-lg bg-[#100f1a] border border-[#2a2640]">
+                      <button
+                        type="button"
+                        disabled={status === 'exporting'}
+                        onClick={() => setSettings((s) => ({ ...s, exportMode: 'final' }))}
+                        className={`py-1.5 px-2 rounded-md text-[11px] font-medium transition-colors ${
+                          settings.exportMode === 'final'
+                            ? 'bg-[#7c3aed] text-white'
+                            : 'text-[#9e96c2] hover:text-white'
+                        }`}
+                      >
+                        Final Quality (Original)
+                      </button>
+                      <button
+                        type="button"
+                        disabled={status === 'exporting' || readyProxyCount === 0}
+                        onClick={() => setSettings((s) => ({ ...s, exportMode: 'proxy' }))}
+                        className={`py-1.5 px-2 rounded-md text-[11px] font-medium transition-colors disabled:opacity-35 disabled:pointer-events-none ${
+                          settings.exportMode === 'proxy'
+                            ? 'bg-[#d97706] text-white'
+                            : 'text-[#9e96c2] hover:text-white'
+                        }`}
+                      >
+                        Fast Proxy Draft ({readyProxyCount})
+                      </button>
+                    </div>
+
+                    <label className="flex items-start gap-2.5 p-2.5 rounded-lg bg-[#171528] border border-[#2a2640] cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        disabled={status === 'exporting'}
+                        checked={Boolean(settings.lowEndMode)}
+                        onChange={(e) => setSettings((s) => ({ ...s, lowEndMode: e.target.checked }))}
+                        className="w-4 h-4 mt-0.5 accent-[#7c3aed] rounded shrink-0"
+                      />
+                      <span className="text-[11px] leading-relaxed text-[#d4cff0]">
+                        <strong>Low-End Export Mode</strong>{' '}
+                        <span className="text-[#8d86b0]">
+                          — Recommended for Celeron N3150 / 4 GB RAM. Caps encoding to 2 threads, uses bounded decoder caches, preset <code>veryfast</code>, and yields between frames to keep Windows responsive.
+                        </span>
+                      </span>
+                    </label>
+                  </div>
 
                   {activePreset.recommendedAspect &&
                     activePreset.recommendedAspect !== project.settings.aspectRatio && (
                       <p className="text-[11px] text-[#c4b5fd] bg-[#211b3b] border border-[#3f346b] rounded-md px-3 py-2">
-                        Tip: {activePreset.label} recommends {activePreset.recommendedAspect}. Current canvas is {project.settings.aspectRatio}.
+                        Tip: {activePreset.label} recommends {activePreset.recommendedAspect}. Project canvas is {project.settings.aspectRatio} and will remain unchanged.
                       </p>
                     )}
 
-                  {!caps.supportsMp4 && (
+                  {!isDesktop && (
                     <p className="text-[11px] text-[#9790b8] leading-relaxed">
-                      This browser exports natively to WebM. For H.264/MP4 FFmpeg encoding on Windows, download the C++17 Desktop Kit from the top bar.
+                      Running in browser preview mode. For genuine FFmpeg H.264/H.265 + AAC MP4 rendering with offline frame-accurate audio sync, export inside the CineEditor Windows desktop app.
                     </p>
                   )}
                 </div>
               )}
 
+              {/* Export Progress Panel */}
               {status === 'exporting' && (
-                <div className="space-y-2 pt-2">
-                  <div className="flex justify-between text-[11px] font-mono tabular-nums text-[#e9ddff]">
-                    <span>Rendering video frames...</span>
-                    <span>{Math.round(progress.progress * 100)}%</span>
+                <div className="p-3.5 rounded-lg bg-[#171528] border border-[#3a2d66] space-y-2.5">
+                  <div className="flex items-center justify-between gap-2 text-[11px]">
+                    <span className="font-medium text-[#e9ddff] truncate">{progress.stage}</span>
+                    <span className="font-mono tabular-nums text-[#c4b5fd] font-semibold shrink-0">
+                      {Math.round(progress.progress * 100)}%
+                    </span>
                   </div>
                   <div className="h-2 rounded-full bg-[#242038] overflow-hidden">
                     <div
@@ -1217,35 +1739,79 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                       style={{ width: `${Math.round(progress.progress * 100)}%` }}
                     />
                   </div>
-                  <div className="flex justify-between text-[10px] font-mono tabular-nums text-[#8d86b0]">
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[10px] font-mono tabular-nums text-[#9e96c2]">
+                    <div>
+                      <span className="text-[#6f6891] block">Elapsed</span>
+                      {progress.elapsedSeconds.toFixed(1)}s
+                    </div>
+                    <div>
+                      <span className="text-[#6f6891] block">Remaining</span>
+                      {formatDurationShort(progress.etaSeconds)}
+                    </div>
+                    <div>
+                      <span className="text-[#6f6891] block">Frames</span>
+                      {progress.framesRendered}/{progress.totalFrames}
+                    </div>
+                    <div>
+                      <span className="text-[#6f6891] block">Output</span>
+                      {dims.width}×{dims.height} · {settings.fps}p
+                    </div>
+                  </div>
+                  <div className="flex items-center justify-between text-[10px] font-mono text-[#8d86b0] pt-0.5">
                     <span>
-                      {formatTimecode(progress.currentTime)} / {formatTimecode(progress.totalDuration)}
+                      {settings.format.toUpperCase()} · {progress.encoderUsed || videoCodec.toUpperCase()}
                     </span>
-                    <span>Elapsed {progress.elapsedSeconds.toFixed(1)}s</span>
+                    <span>Est. ~{formatFileSize(estimatedBytes)}</span>
                   </div>
                 </div>
               )}
 
+              {/* Export Completed Panel */}
               {status === 'done' && outputInfo && (
-                <div className="p-3 rounded-lg bg-[#102924] border border-[#1d5e50] text-[#a7f3d0] text-[12px] space-y-1">
-                  <div className="flex items-center gap-2">
-                    <CheckCircle2 className="w-4 h-4 shrink-0 text-[#34d399]" />
-                    <span>
-                      {outputInfo.savedNative ? 'Saved ' : 'Downloaded '}
-                      <strong>{outputInfo.filename}</strong> ({formatFileSize(outputInfo.size)}).
+                <div className="p-3.5 rounded-lg bg-[#102924] border border-[#1d5e50] text-[#a7f3d0] text-[12px] space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <CheckCircle2 className="w-4 h-4 shrink-0 text-[#34d399]" />
+                      <span className="font-semibold">Export completed</span>
+                    </div>
+                    <span className="font-mono tabular-nums text-[11px] text-[#6ee7b7]">
+                      {formatFileSize(outputInfo.size)}
                     </span>
                   </div>
-                  {outputInfo.savedPath && (
-                    <div className="pl-6 text-[10px] font-mono text-[#6ee7b7] truncate" title={outputInfo.savedPath}>
-                      {outputInfo.savedPath}
+                  <div className="pl-6 space-y-1 text-[11px]">
+                    <div className="font-medium text-white break-all">{outputInfo.filename}</div>
+                    {outputInfo.savedPath && (
+                      <div className="font-mono text-[10px] text-[#6ee7b7] break-all">
+                        {outputInfo.savedPath}
+                      </div>
+                    )}
+                    <div className="font-mono text-[10px] text-[#a7f3d0] pt-0.5">
+                      {outputInfo.verifiedW && outputInfo.verifiedH
+                        ? `Verified: ${outputInfo.verifiedW}×${outputInfo.verifiedH} px`
+                        : `Requested: ${outputInfo.requestedW}×${outputInfo.requestedH} px`}
+                      {outputInfo.duration != null ? ` · ${outputInfo.duration.toFixed(2)}s` : ''}
+                      {outputInfo.videoCodec ? ` · ${outputInfo.videoCodec.toUpperCase()}` : ''}
+                      {outputInfo.audioCodec ? ` / ${outputInfo.audioCodec.toUpperCase()}` : ''}
+                      {outputInfo.encoderUsed ? ` (${outputInfo.encoderUsed})` : ''}
                     </div>
-                  )}
-                  {outputInfo.verifiedW !== null && outputInfo.verifiedH !== null && (
-                    <div className="pl-6 text-[11px] font-mono tabular-nums text-[#6ee7b7]">
-                      {outputInfo.verifiedW === outputInfo.requestedW &&
-                      outputInfo.verifiedH === outputInfo.requestedH
-                        ? `Verified file metadata: ${outputInfo.verifiedW} × ${outputInfo.verifiedH} px`
-                        : `Warning: encoder produced ${outputInfo.verifiedW} × ${outputInfo.verifiedH} px (requested ${outputInfo.requestedW} × ${outputInfo.requestedH} px)`}
+                    {outputInfo.warnings && outputInfo.warnings.length > 0 && (
+                      <div className="pt-1 space-y-0.5 text-[10px] text-[#fcd34d]">
+                        {outputInfo.warnings.map((w, idx) => (
+                          <div key={idx}>• {w}</div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                  {isDesktop && outputInfo.savedPath && (
+                    <div className="pl-6 pt-1">
+                      <button
+                        type="button"
+                        onClick={handleOpenFolder}
+                        className="flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[#164239] hover:bg-[#1c574b] border border-[#2a7d6c] text-[11px] font-medium text-white"
+                      >
+                        <FolderOpen className="w-3.5 h-3.5" />
+                        <span>Open Folder</span>
+                      </button>
                     </div>
                   )}
                 </div>
@@ -1259,10 +1825,10 @@ export const ExportModal: React.FC<ExportModalProps> = ({
               )}
             </div>
 
-            {/* Right Live Video Preview Card (bounded thumbnail canvas matching output aspect) */}
-            <div className="lg:w-[270px] shrink-0 flex flex-col justify-center items-center gap-2.5">
+            {/* Right Live Video Preview Card */}
+            <div className="lg:w-[252px] shrink-0 flex flex-col justify-start items-center gap-2.5 lg:pt-6">
               <div
-                className="relative w-full max-h-[260px] rounded-lg overflow-hidden bg-black border border-[#2d2945] shadow-xl flex items-center justify-center"
+                className="relative w-full max-h-[250px] rounded-lg overflow-hidden bg-black border border-[#2d2945] shadow-xl flex items-center justify-center"
                 style={{ aspectRatio: `${previewDims.width} / ${previewDims.height}` }}
               >
                 <canvas
@@ -1285,9 +1851,31 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                   </button>
                 )}
               </div>
-              <div className="w-full flex items-center justify-between text-[11px] font-mono tabular-nums text-[#9e96c2]">
-                <span>{dims.width} × {dims.height}</span>
-                <span>{formatTimecode(previewTime)}</span>
+              <div className="w-full rounded-lg bg-[#100f1a] border border-[#252238] p-2.5 space-y-1 text-[10px] font-mono tabular-nums text-[#9e96c2]">
+                <div className="flex justify-between">
+                  <span className="text-[#6f6891]">Format</span>
+                  <span className="text-[#e9ddff]">
+                    {settings.format.toUpperCase()} · {settings.format === 'mp4' ? videoCodec.toUpperCase() : 'VP8/VP9'}
+                  </span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-[#6f6891]">Dimensions</span>
+                  <span className="text-[#e9ddff]">{dims.width} × {dims.height}</span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-[#6f6891]">Frame Rate</span>
+                  <span className="text-[#e9ddff]">{settings.fps} FPS</span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-[#6f6891]">Audio</span>
+                  <span className="text-[#e9ddff]">
+                    {settings.format === 'mp4' ? 'AAC' : 'Opus'} {((settings.audioSampleRate ?? 48000) / 1000).toFixed(1)}kHz · {settings.audioBitrateKbps ?? 128}k
+                  </span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-[#6f6891]">Preview</span>
+                  <span>{formatTimecode(previewTime)}</span>
+                </div>
               </div>
             </div>
           </div>
@@ -1303,7 +1891,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
               </span>
             </div>
             <div>
-              <span className="text-[#8d86b0] mr-1.5">File Size:</span>
+              <span className="text-[#8d86b0] mr-1.5">Est. Size:</span>
               <span className="font-mono tabular-nums text-[#f3f1fc] font-medium">
                 ~{formatFileSize(estimatedBytes)}
               </span>
@@ -1327,17 +1915,51 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                   Close
                 </button>
                 <button
-                  disabled={totalDuration <= 0.05 || !validation.valid}
-                  onClick={handleStart}
+                  disabled={!canStart}
+                  onClick={() => runExportNow(false)}
                   className="flex items-center gap-2 px-5 py-2 rounded-lg bg-[#7c3aed] hover:bg-[#8b5cf6] disabled:opacity-40 text-white text-[12px] font-semibold shadow-lg transition-colors"
                 >
                   <Rocket className="w-3.5 h-3.5" />
-                  <span>{status === 'done' ? 'Export Again' : 'Export'}</span>
+                  <span>{status === 'done' ? 'Export Again' : settings.format === 'mp4' ? 'Export MP4' : 'Export WebM'}</span>
                 </button>
               </>
             )}
           </div>
         </div>
+
+        {/* Overwrite Confirmation Modal */}
+        {confirmOverwrite && destValidation && (
+          <div className="absolute inset-0 z-30 bg-black/75 flex items-center justify-center p-4">
+            <div className="w-full max-w-[400px] rounded-xl bg-[#181627] border border-[#3d3560] p-5 shadow-2xl space-y-3">
+              <div className="flex items-center gap-2 text-[#fbbf24]">
+                <AlertTriangle className="w-5 h-5 shrink-0" />
+                <h4 className="text-[14px] font-semibold text-white">Replace Existing File?</h4>
+              </div>
+              <p className="text-[12px] text-[#cfc9e8] leading-relaxed">
+                <strong>{destValidation.normalizedFilename}</strong> already exists in this folder. Exporting will safely replace it only after the new file finishes rendering.
+              </p>
+              <div className="font-mono text-[10px] text-[#8d86b0] break-all">
+                {destValidation.fullPath}
+              </div>
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setConfirmOverwrite(false)}
+                  className="px-3.5 py-1.5 rounded-lg bg-[#231f3a] hover:bg-[#312b4f] text-[12px] text-[#d4cff0]"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={() => runExportNow(true)}
+                  className="px-3.5 py-1.5 rounded-lg bg-[#d97706] hover:bg-[#f59e0b] text-[12px] font-semibold text-white"
+                >
+                  Overwrite &amp; Export
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );
